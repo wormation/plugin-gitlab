@@ -1,0 +1,11 @@
+id = "gitlab"
+version = "0.1.0"
+kinds = ["gitlab.project"]
+tenant_hosts = true
+http_credential = true
+icon = "git-merge"
+protocol = "0.3.0"
+
+[execution."gitlab.project"]
+automatic_retry = true
+requires = ["expressions", "batch", "http", "required-http-credential", "http-body-10m", "gitlab-api"]
