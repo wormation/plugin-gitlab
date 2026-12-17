@@ -1,0 +1,59 @@
+{
+  "format": 1,
+  "variables": {},
+  "flows": [
+    {
+      "key": "71f57285-8e61-4d7f-9f31-05d6159a895a",
+      "name": "GitLab · list issues",
+      "credentials": [
+        {
+          "type": "gitlabApi",
+          "name": "GitLab smoke account"
+        }
+      ],
+      "settings": {
+        "tags": [
+          "node-smoke-test"
+        ]
+      },
+      "definition": {
+        "edges": [
+          {
+            "from": "start",
+            "to": "read"
+          }
+        ],
+        "nodes": [
+          {
+            "id": "start",
+            "type": "trigger.start",
+            "position": {
+              "x": 0,
+              "y": 0
+            },
+            "config": {}
+          },
+          {
+            "id": "read",
+            "type": "tenantpkg.gitlab.gitlab.project@0.1.0:6db7c4841ea061021ba808aacdead621ce998eb421ff69203136fbcc06b82ffa",
+            "position": {
+              "x": 270,
+              "y": 0
+            },
+            "config": {
+              "operation": "issues",
+              "credential": "rustmation:credential:0",
+              "project": "{{ $json.project }}",
+              "query": [
+                {
+                  "name": "per_page",
+                  "value": "1"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
