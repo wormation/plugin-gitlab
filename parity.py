@@ -68,7 +68,7 @@ def check(api, args):
     def respond(method, path, headers, raw):
         calls.append((method, path, headers.get("Content-Type"), raw))
         assert headers["x-fixture-origin"] == ORIGIN
-        if mode == "bearer":
+        if plugin_call or mode == "bearer":
             assert headers["Authorization"] == "Bearer " + TOKEN and not headers.get(
                 "PRIVATE-TOKEN"
             )
@@ -104,9 +104,10 @@ def check(api, args):
             )
         return 200, BODY, {"X-Next-Page": "3"}
 
-    def account(call, origin=ORIGIN, generic=False):
-        kind = "httpBearer" if generic else "gitlabApi"
-        fields = {"origin": origin} if generic else {"baseUrl": origin}
+    plugin_call = False
+
+    def account(call, origin=ORIGIN, kind="gitlabApi"):
+        fields = {"baseUrl": origin} if kind == "gitlabApi" else {"origin": origin}
         return call(
             "CredentialService/CreateCredential",
             name=kind + " " + origin,
@@ -129,6 +130,8 @@ def check(api, args):
             for name in ("project", "repository", "api", "cicd", "download")
         }
         kind = kinds["project"]
+        request, = plugin["credentialRequests"]
+        recipe = request["id"]
         activation = {
             "package": "gitlab",
             "version": plugin["version"],
@@ -136,17 +139,13 @@ def check(api, args):
             "enabled": True,
             "hosts": ["gitlab.com"],
             "operations": [
-                {"kind": k, "operation": "gitlab-api", "approved": True}
-                for k in kinds.values()
-            ]
-            + [
                 {
                     "kind": kinds["download"],
                     "operation": "binary-download",
                     "approved": True,
                 }
             ],
-            "allowCredential": True,
+            "approvedTypes": [recipe],
             "acknowledgeUnsigned": True,
         }
         call("PluginService/SetPluginActivation", **activation)
@@ -158,7 +157,7 @@ def check(api, args):
                     "key": "71f57285-8e61-4d7f-9f31-05d6159a895a",
                     "name": "GitLab · list issues",
                     "credentials": [
-                        {"type": "gitlabApi", "name": "GitLab smoke account"}
+                        {"type": recipe, "name": "GitLab smoke account"}
                     ],
                     "settings": {"tags": ["node-smoke-test"]},
                     "definition": {
@@ -191,18 +190,19 @@ def check(api, args):
         (flow_id,) = call("VersionService/ImportBundle", bundleJson=json.dumps(smoke))[
             "flowIds"
         ]
-        credential = account(call)
+        native = account(call)
+        credential = account(call, kind=recipe)
         wrong = account(call, "https://other.invalid")
-        bearer = account(call, generic=True)
+        bearer = account(call, kind="httpBearer")
         nested = account(call, ORIGIN + "/team")
+        connection = account(call, ORIGIN + "/team", recipe)
         print(kind, hashlib.sha256(args.bundle.read_bytes()).hexdigest(), flush=True)
         for mode, config, count, ok in [
             ("list", LIST, 1, True),
             ("bearer", LIST, 1, True),
             ("numeric", dict(LIST, project="42"), 1, True),
             ("merge", MERGES, 1, True),
-            ("instance", dict(LIST, baseUrl=ORIGIN + "/team/"), 1, True),
-            ("wrong-root", dict(LIST, baseUrl=ORIGIN + "/other"), 0, False),
+            ("instance", dict(LIST, project="42"), 1, True),
             ("segments", dict(LIST, project="a%2Fb ?#"), 1, True),
             ("create", CREATE, 1, True),
             ("default", {"operation": "createIssue", "project": "42"}, 1, True),
@@ -214,25 +214,26 @@ def check(api, args):
             ("denied", LIST, 1, False),
             ("rate", LIST, 1, False),
             ("empty", LIST, 1, True),
-            ("wrong", LIST, 0, False),
             ("echo", LIST, 1, True),
             ("boundary", LIST, 1, True),
             ("oversize", LIST, 1, False),
             ("batch", LIST, 16, True),
         ]:
             pair = []
-            selected = {
-                "bearer": bearer,
-                "wrong": wrong,
-                "instance": nested,
-                "wrong-root": nested,
-            }.get(mode, credential)
-            for node in [NATIVE, kind]:
+            selected = {"bearer": bearer, "instance": nested}.get(mode, native)
+            for node, account_id in [
+                (NATIVE, selected),
+                (kind, connection if mode == "instance" else credential),
+            ]:
+                plugin_call = node == kind
                 calls.clear()
+                settings = config
+                if mode == "instance" and not plugin_call:
+                    settings = dict(config, baseUrl=ORIGIN + "/team/")
                 result = api.run(
                     call,
                     node,
-                    dict(config, credential=selected),
+                    dict(settings, credential=account_id),
                     [ITEM] * (16 if mode == "batch" else 1),
                 )
                 assert TOKEN not in json.dumps(result)
@@ -249,6 +250,8 @@ def check(api, args):
                     row["headers"].pop("date", None)
                 pair.append((calls.copy(), rows))
             assert pair[0] == pair[1], mode
+            if mode == "instance":
+                assert calls[0][1].startswith("/team/api/v4/")
             if mode == "create":
                 assert json.loads(calls[0][3]) == ITEM["data"]
             if mode == "list":
@@ -262,8 +265,23 @@ def check(api, args):
                     and rows[0]["body"][0]["source_branch"] == "feature/test"
                 )
             print(mode, count, "requests per implementation", flush=True)
-        for node in [NATIVE, kind]:
-            downstream(api, call, node, credential)
+        # A saved URL from an older node must never redirect a new connection.
+        plugin_call = True
+        mode = "switch"
+        for selected, prefix in [(connection, "/team"), (credential, "")]:
+            calls.clear()
+            result = api.run(
+                call, kind,
+                dict(LIST, project="42", baseUrl=ORIGIN + "/old", credential=selected),
+                [ITEM],
+            )
+            assert result["status"] == "succeeded", result.get("error")
+            assert len(calls) == 1 and calls[0][1].startswith(
+                prefix + "/api/v4/projects/42/issues?"
+            )
+        for node, selected in [(NATIVE, native), (kind, credential)]:
+            plugin_call = node == kind
+            downstream(api, call, node, selected)
         mode = "extended"
         for name, config, method, path, payload in [
             (
@@ -351,8 +369,7 @@ def check(api, args):
         mode = "list"
         calls.clear()
         for change in [
-            {"allowCredential": False},
-            {"operations": []},
+            {"approvedTypes": []},
             {"hosts": ["other.invalid"]},
         ]:
 
@@ -378,7 +395,7 @@ def check(api, args):
                 "name": "GitLab",
                 "provider": "gitlab",
                 "baseUrl": ORIGIN,
-                "credentialId": credential,
+                "credentialId": native,
                 "enabled": True,
             },
         )
@@ -391,9 +408,9 @@ def check(api, args):
 
             before = snapshot()
             for selected, base, replacement in [
-                (credential, ORIGIN, bearer),
+                (native, ORIGIN, bearer),
                 (wrong, ORIGIN, wrong),
-                (credential, "https://other.invalid", credential),
+                (native, "https://other.invalid", native),
             ]:
                 flow = call("FlowService/CreateFlow", name="GitLab blocker")["flow"]
                 (start,) = flow["nodes"]
@@ -423,13 +440,13 @@ def check(api, args):
                     credentialId=replacement,
                 )
                 assert preview["blockers"] and not preview.get("review")
-            for config, selected in [
-                (LIST, credential),
-                (CREATE, bearer),
-                (dict(MERGES, baseUrl=ORIGIN + "/team"), nested),
+            for config, selected, replacement in [
+                (LIST, native, credential),
+                (CREATE, bearer, credential),
+                (dict(MERGES, baseUrl=ORIGIN + "/team"), nested, connection),
             ]:
                 api.migration(
-                    call, [(NATIVE, selected), (kind, selected)], config, activation
+                    call, [(NATIVE, selected), (kind, replacement)], config, activation
                 )
             assert not calls
             assert before == snapshot()
@@ -450,6 +467,7 @@ def check(api, args):
                 activation,
                 version=second["version"],
                 installation=second["installation"],
+                approvedTypes=[r["id"] for r in second["credentialRequests"]],
                 operations=[],
             ),
         )["plugin"]

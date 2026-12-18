@@ -8,7 +8,6 @@ mod contracts;
 mod parameters;
 mod response;
 use catalog::{NODES, Node, Route};
-const BASE: &str = "https://gitlab.com";
 const LIMIT: u32 = 10 * 1024 * 1024;
 struct GitLab;
 
@@ -104,11 +103,10 @@ fn fixed<'a>(config: &'a Value, key: &str, default: &'a str) -> Result<&'a str, 
 
 fn validate(node: &'static Node, config: &Value) -> Result<Endpoint, String> {
     // Match the host's forge root grammar before URL normalization.
-    let raw = match &config["baseUrl"] {
-        Value::Null => BASE,
-        Value::String(s) => s.trim_end_matches('/'),
-        _ => return Err("Expected a fixed GitLab instance URL".into()),
-    };
+    let raw = config["credential"]["url"]
+        .as_str()
+        .ok_or("Select a GitLab connection with a base URL")?
+        .trim_end_matches('/');
     let base = Url::parse(raw).map_err(|_| "Invalid GitLab instance URL")?;
     if base.scheme() != "https"
         || raw.len() > 2048
@@ -353,7 +351,8 @@ mod tests {
     }
     #[test]
     fn identifiers_are_single_segments() {
-        let config = json!({"project":"app/a/My #1 %2F?"});
+        let config =
+            json!({"credential":{"url":"https://gitlab.com"},"project":"app/a/My #1 %2F?"});
         let endpoint = validate(&config).unwrap();
         let req = request(&endpoint, &config, |key| Ok(config[key].clone())).unwrap();
         assert_eq!(
@@ -367,7 +366,7 @@ mod tests {
     }
     #[test]
     fn preserve_query_order_and_typed_payload() {
-        let config = json!({"baseUrl":"https://git.example/gitlab/","project":"42","operation":"createIssue","body":"{{ $json.data }}","query":[{"name":"labels","value":"a"},{"name":"labels","value":"b"}]});
+        let config = json!({"credential":{"url":"https://git.example/gitlab/"},"project":"42","operation":"createIssue","body":"{{ $json.data }}","query":[{"name":"labels","value":"a"},{"name":"labels","value":"b"}]});
         let req = request(&validate(&config).unwrap(), &config, |key| {
             Ok(if key == "body" {
                 json!({"title":"Bug"})
@@ -384,6 +383,7 @@ mod tests {
     }
     #[test]
     fn reject_unsafe_instances() {
+        assert!(validate(&json!({"project":"42","baseUrl":"https://gitlab.com"})).is_err());
         for base in [
             "http://git.example",
             "https://{{ $json.host }}",
@@ -392,7 +392,7 @@ mod tests {
             "https://git.example/?q",
             "https://git.example/#x",
         ] {
-            assert!(validate(&json!({"project":"42","baseUrl":base})).is_err());
+            assert!(validate(&json!({"project":"42","credential":{"url":base}})).is_err());
         }
     }
     #[test]

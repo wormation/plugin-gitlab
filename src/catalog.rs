@@ -1,4 +1,4 @@
-use crate::{BASE, Capability, Descriptor, Value, json};
+use crate::{Capability, Descriptor, Value, json};
 
 pub struct Node {
     pub kind: &'static str,
@@ -266,7 +266,6 @@ impl Node {
             .collect();
         let mut fields = vec![
             json!({"name":"operation","label":"Operation","type":"select","default":self.routes[0].id,"options":options,"runtimeExpression":false}),
-            json!({"name":"baseUrl","label":"GitLab instance URL","type":"string","default":BASE,"runtimeExpression":false}),
         ];
         if self.kind == "gitlab.api" {
             let methods: Vec<_> = ["GET", "POST", "PUT", "PATCH", "DELETE"]
@@ -288,7 +287,7 @@ impl Node {
             }
         }
         fields.push(json!({"name":"query","label":"Query parameters","type":"keyValue","templateKeyValues":true,"expression":true}));
-        let mut schema = json!({"forgeCredential":"gitlabApi","requiredHttpCredential":true});
+        let mut schema = json!({});
         let mut requires = vec![Capability::Http, Capability::Expressions];
         if self.download() {
             requires.push(Capability::BinaryDownload);

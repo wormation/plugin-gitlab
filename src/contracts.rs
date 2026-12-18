@@ -1,7 +1,10 @@
 use super::*;
 use std::collections::HashSet;
 
-fn build(kind: &str, config: Value) -> Result<(Endpoint, host::HttpRequest), String> {
+fn build(kind: &str, mut config: Value) -> Result<(Endpoint, host::HttpRequest), String> {
+    if config.get("credential").is_none() {
+        config["credential"] = json!({"url":"https://gitlab.com"});
+    }
     let node = NODES.iter().find(|n| n.kind == kind).unwrap();
     let endpoint = validate(node, &config)?;
     let req = request(&endpoint, &config, |key| Ok(config[key].clone()))?;
@@ -20,14 +23,15 @@ fn every_editor_operation_builds_a_request() {
         let fields = schema["fields"].as_array().unwrap();
         let mut names = HashSet::new();
         for field in fields {
+            assert_ne!(field["name"], "baseUrl");
             assert!(names.insert(field["name"].as_str().unwrap()));
         }
         let mut ids = HashSet::new();
         for option in fields[0]["options"].as_array().unwrap() {
             let id = option["value"].as_str().unwrap();
             assert!(ids.insert(id));
-            let mut cfg =
-                json!({"operation":id,"project":"g/r","baseUrl":"https://git.example/sub"});
+            let mut cfg = json!({"operation":id,"project":"g/r","baseUrl":"https://stale.example",
+                    "credential":{"origin":"https://git.example","url":"https://git.example/sub"}});
             for f in fields {
                 if f["required"] == true
                     && f["name"] != "project"

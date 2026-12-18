@@ -1,6 +1,6 @@
 # GitLab for Wormation
 
-Version 1.0.0 provides five nodes under **Integrations**:
+Version 2.0.0 provides five nodes under **Integrations**:
 
 | Node | Kind | Use it for |
 | --- | --- | --- |
@@ -10,30 +10,30 @@ Version 1.0.0 provides five nodes under **Integrations**:
 | GitLab API | `gitlab.api` | Users, groups, projects, search and custom REST calls |
 | GitLab Download | `gitlab.download` | Raw files, repository ZIPs and job artifacts |
 
-Use protocol 0.3 servers and workers supporting `gitlab-api`, `paged-reads`,
-`http-body-10m`, `binary-download` and `download-envelope`. The local test
-reference is Wormation `6be59d2`. The package uses the existing `gitlabApi`
-credential. Review grants when upgrading; older pinned flows stay on their version.
+Use protocol 0.3 servers and workers supporting plugin credentials with service
+paths, `paged-reads`, `http-body-10m`, `binary-download` and `download-envelope`.
+Review grants when upgrading; older pinned flows stay on their version.
 Verify the release SHA-256 and signature according to your installation policy.
 
 ## Connect
 
-1. Approve the exact instance host (`gitlab.com` by default), HTTP credential
-   access and the `gitlab-api` operation for each kind you need. Approve
+1. Approve the exact instance host and the **GitLab connection** credential type.
+   This grants access across all five nodes. Approve
    `binary-download` separately for GitLab Download. The API node can call
    any REST endpoint allowed by the token, including administrative writes.
-   Use a narrowly scoped account and approve this node selectively. For private
+   Use a narrowly scoped account. For private
    addresses the installation administrator must also allow the destination
    network for your tenant.
-2. Set a fixed HTTPS instance URL such as `https://gitlab.com` or
-   `https://git.example.org/team`, without `/api/v4`. Bind a GitLab API
-   credential (`gitlabApi`) with that exact base and a token authorized for
-   the project. Use `read_api` for reads or `api` for writes. The worker
-   injects `PRIVATE-TOKEN`. Compatible HTTP credentials such as HTTP Bearer
-   must match the origin. Marketplace registration grants no workflow access.
+2. Create a **GitLab connection**. Enter the **GitLab base URL** (for example
+   `https://gitlab.com` or `https://git.example.org/team`) without `/api/v4`.
+   Enter the access token without a prefix. Use `read_api` for reads or `api`
+   for writes. The worker sends the token as `Authorization: Bearer`.
 3. Import `smoke.json`, bind the GitLab credential and provide an item like
    `{"project":"group/subgroup/repo"}`. Use a raw path or numeric ID such as
-   `"42"`. The plugin encodes the project as one path segment.
+   `"42"`. The plugin encodes the project as one path segment. For installations
+   under a subpath, use numeric project IDs. Wormation's service path checks
+   reject encoded slashes, including those in group/project paths, branch
+   names and nested file paths sent as a single segment.
 
 ## Operations and migration
 
@@ -93,9 +93,10 @@ required parameters, permissions, version and subscription restrictions.
   per file. The worker returns a `binary` reference. Redirects to external
   object storage are not followed.
 
-Review the draft replacement for `integration.gitlab` against the verified
-package pin. Check the project, instance, credential, query and JSON before
-applying and publishing separately. Keep HTTP endpoints, batches over 1,024
+When moving from `integration.gitlab` or a plugin version using `gitlabApi`
+or HTTP Bearer, create a **GitLab connection** for each installation and select
+it on the upgraded nodes. Existing node `baseUrl` values are ignored. Check
+the connection, project, query and JSON before publishing. Keep HTTP endpoints, batches over 1,024
 items and bodies over 10 MiB native. To roll back, discard the draft or
 restore and republish the native revision. Keep pinned dependencies for
 pending runs. Migration leaves Marketplace settings and credentials intact.

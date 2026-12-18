@@ -1,27 +1,40 @@
 id = "gitlab"
-version = "1.0.0"
+version = "2.0.0"
 kinds = ["gitlab.project", "gitlab.repository", "gitlab.cicd", "gitlab.api", "gitlab.download"]
 tenant_hosts = true
-http_credential = true
 icon = "git-merge"
 protocol = "0.3.0"
 
+[[credential_types]]
+id = "connection"
+label = "GitLab connection"
+expose = true
+service_url = { label = "GitLab base URL", placeholder = "https://gitlab.com", description = "Include any installation subpath. Omit /api/v4.", path = true }
+fields = [{ name = "token", label = "Access token", secret = true }]
+auth = { kind = "bearer", token = "token" }
+test_path = "/api/v4/user"
+
+[[credential_bindings]]
+type = "connection"
+kinds = ["gitlab.project", "gitlab.repository", "gitlab.cicd", "gitlab.api", "gitlab.download"]
+required = true
+
 [execution."gitlab.project"]
 automatic_retry = false
-requires = ["expressions", "batch", "http", "required-http-credential", "http-body-10m", "gitlab-api", "paged-reads"]
+requires = ["expressions", "batch", "http", "http-body-10m", "paged-reads"]
 
 [execution."gitlab.repository"]
 automatic_retry = false
-requires = ["expressions", "batch", "http", "required-http-credential", "http-body-10m", "gitlab-api", "paged-reads"]
+requires = ["expressions", "batch", "http", "http-body-10m", "paged-reads"]
 
 [execution."gitlab.cicd"]
 automatic_retry = false
-requires = ["expressions", "batch", "http", "required-http-credential", "http-body-10m", "gitlab-api", "paged-reads"]
+requires = ["expressions", "batch", "http", "http-body-10m", "paged-reads"]
 
 [execution."gitlab.api"]
 automatic_retry = false
-requires = ["expressions", "batch", "http", "required-http-credential", "http-body-10m", "gitlab-api", "paged-reads"]
+requires = ["expressions", "batch", "http", "http-body-10m", "paged-reads"]
 
 [execution."gitlab.download"]
 automatic_retry = false
-requires = ["expressions", "http", "required-http-credential", "gitlab-api", "binary-download", "download-envelope"]
+requires = ["expressions", "http", "binary-download", "download-envelope"]
