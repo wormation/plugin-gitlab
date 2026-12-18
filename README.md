@@ -1,14 +1,16 @@
 # GitLab for Wormation
 
-Version 2.0.0 provides five nodes under **Integrations**:
+Version 3.0.0 provides seven nodes in the **GitLab** palette group:
 
 | Node | Kind | Use it for |
 | --- | --- | --- |
-| GitLab | `gitlab.project` | Issues, merge requests, reviews, time tracking, members, labels, milestones and boards |
+| GitLab Issues | `gitlab.issues` | Issues, comments, links and time tracking |
+| GitLab Merge Requests | `gitlab.merge_requests` | Reviews, approvals, discussions, diffs and merging |
+| GitLab Projects & Groups | `gitlab.project` | Projects, groups, members, users, labels, milestones and boards |
 | GitLab Repository | `gitlab.repository` | Files, branches, commits, statuses, tags and releases |
 | GitLab CI/CD | `gitlab.cicd` | Pipelines, tests, jobs, environments, deployments and schedules |
-| GitLab API | `gitlab.api` | Users, groups, projects, search and custom REST calls |
-| GitLab Download | `gitlab.download` | Raw files, repository ZIPs and job artifacts |
+| GitLab Custom Request | `gitlab.api` | Custom REST calls and global search |
+| GitLab Binary Download | `gitlab.download` | Raw files, repository ZIPs and job artifacts |
 
 Use protocol 0.3 servers and workers supporting plugin credentials with service
 paths, `paged-reads`, `http-body-10m`, `binary-download` and `download-envelope`.
@@ -18,8 +20,8 @@ Verify the release SHA-256 and signature according to your installation policy.
 ## Connect
 
 1. Approve the exact instance host and the **GitLab connection** credential type.
-   This grants access across all five nodes. Approve
-   `binary-download` separately for GitLab Download. The API node can call
+   This grants access across all seven nodes. Approve
+   `binary-download` separately for GitLab Binary Download. GitLab Custom Request can call
    any REST endpoint allowed by the token, including administrative writes.
    Use a narrowly scoped account. For private
    addresses the installation administrator must also allow the destination
@@ -37,7 +39,13 @@ Verify the release SHA-256 and signature according to your installation policy.
 
 ## Operations and migration
 
-`issues` (default) and `pullRequests` (merge requests) default to one page per
+When upgrading from v2, move issue and merge request operations from **GitLab**
+to **GitLab Issues** and **GitLab Merge Requests** respectively. Move project,
+group and user operations from **GitLab API** to **GitLab Projects & Groups**.
+Select the operation explicitly when replacing a node that used a v2 default.
+The project field appears only for operations on an existing project.
+
+`issues` and `pullRequests` (merge requests) default to one page per
 input. Supply ordered query pairs such as `page` and `per_page`. Read
 `{{ $json.body[0].iid }}` and use `{{ $json.headers['x-next-page'] }}` for
 the next page when present. Outputs contain `status`, `headers` and `body`.
@@ -46,7 +54,7 @@ the next page when present. Outputs contain `status`, `headers` and `body`.
 or `{{ $json.data }}`. The default payload is `{}`. Nonempty structured
 fields override matching JSON keys. Use the JSON field for additional
 options or to clear a value explicitly. Automatic retries are disabled on
-all five nodes. Check GitLab before retrying an uncertain write; retries
+all seven nodes. Check GitLab before retrying an uncertain write; retries
 can create duplicates. Use an explicit error branch for retrying reads.
 
 ### Examples
@@ -89,7 +97,7 @@ required parameters, permissions, version and subscription restrictions.
   text in `body`. Treat logs, files and variables as sensitive workflow data.
 - REST calls have a 10 MiB limit per input across pages, 1,024 inputs and
   up to 1,024 HTTP requests per execution, subject to host time and output
-  limits. GitLab Download accepts up to 16 inputs and requests up to 64 MiB
+  limits. GitLab Binary Download accepts up to 16 inputs and requests up to 64 MiB
   per file. The worker returns a `binary` reference. Redirects to external
   object storage are not followed.
 

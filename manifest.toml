@@ -1,6 +1,6 @@
 id = "gitlab"
-version = "2.0.0"
-kinds = ["gitlab.project", "gitlab.repository", "gitlab.cicd", "gitlab.api", "gitlab.download"]
+version = "3.0.0"
+kinds = ["gitlab.issues", "gitlab.merge_requests", "gitlab.project", "gitlab.repository", "gitlab.cicd", "gitlab.api", "gitlab.download"]
 tenant_hosts = true
 icon = "git-merge"
 protocol = "0.3.0"
@@ -16,8 +16,16 @@ test_path = "/api/v4/user"
 
 [[credential_bindings]]
 type = "connection"
-kinds = ["gitlab.project", "gitlab.repository", "gitlab.cicd", "gitlab.api", "gitlab.download"]
+kinds = ["gitlab.issues", "gitlab.merge_requests", "gitlab.project", "gitlab.repository", "gitlab.cicd", "gitlab.api", "gitlab.download"]
 required = true
+
+[execution."gitlab.issues"]
+automatic_retry = false
+requires = ["expressions", "batch", "http", "http-body-10m", "paged-reads"]
+
+[execution."gitlab.merge_requests"]
+automatic_retry = false
+requires = ["expressions", "batch", "http", "http-body-10m", "paged-reads"]
 
 [execution."gitlab.project"]
 automatic_retry = false

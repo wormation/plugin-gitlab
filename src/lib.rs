@@ -126,15 +126,15 @@ fn validate(node: &'static Node, config: &Value) -> Result<Endpoint, String> {
             "Use a fixed HTTPS GitLab instance without credentials, query or fragment".into(),
         );
     }
-    if node.kind != "gitlab.api" && config["project"].as_str().is_none_or(str::is_empty) {
-        return Err("fill in `project`".into());
-    }
     let id = fixed(config, "operation", node.routes[0].id)?;
     let route = node
         .routes
         .iter()
         .find(|r| r.id == id)
         .ok_or("select a supported operation")?;
+    if route.needs_project() && config["project"].as_str().is_none_or(str::is_empty) {
+        return Err("fill in `project`".into());
+    }
     let method = if route.method == "CUSTOM" {
         let method = fixed(config, "method", "GET")?;
         ["GET", "POST", "PUT", "PATCH", "DELETE"]
@@ -208,7 +208,7 @@ fn request(
     {
         let mut path = url.path_segments_mut().map_err(|_| "Invalid GitLab URL")?;
         path.pop_if_empty().extend(["api", "v4"]);
-        if endpoint.node.kind != "gitlab.api" {
+        if endpoint.route.needs_project() {
             path.push("projects")
                 .push(&segment("project", render("project")?)?);
         }

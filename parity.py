@@ -127,9 +127,9 @@ def check(api, args):
         )
         kinds = {
             name: next(k for k in plugin["kinds"] if f".gitlab.{name}@" in k)
-            for name in ("project", "repository", "api", "cicd", "download")
+            for name in ("issues", "merge_requests", "project", "repository", "api", "cicd", "download")
         }
-        kind = kinds["project"]
+        kind = kinds["issues"]
         request, = plugin["credentialRequests"]
         recipe = request["id"]
         activation = {
@@ -149,6 +149,8 @@ def check(api, args):
             "acknowledgeUnsigned": True,
         }
         call("PluginService/SetPluginActivation", **activation)
+        palette = call("FlowService/ListNodeTypes")["types"]
+        assert {n["type"] for n in palette if n.get("category") == "GitLab"} == set(kinds.values())
         smoke = {
             "format": 1,
             "variables": {},
@@ -223,9 +225,10 @@ def check(api, args):
             selected = {"bearer": bearer, "instance": nested}.get(mode, native)
             for node, account_id in [
                 (NATIVE, selected),
-                (kind, connection if mode == "instance" else credential),
+                (kinds["merge_requests"] if mode == "merge" else kind,
+                 connection if mode == "instance" else credential),
             ]:
-                plugin_call = node == kind
+                plugin_call = node != NATIVE
                 calls.clear()
                 settings = config
                 if mode == "instance" and not plugin_call:
@@ -285,14 +288,14 @@ def check(api, args):
         mode = "extended"
         for name, config, method, path, payload in [
             (
-                "project",
+                "issues",
                 {"operation": "closeIssue", "project": "42", "issueIid": "7"},
                 "PUT",
                 "projects/42/issues/7",
                 {"state_event": "close"},
             ),
             (
-                "project",
+                "merge_requests",
                 {
                     "operation": "createMergeRequestNote",
                     "project": "42",
@@ -303,6 +306,10 @@ def check(api, args):
                 "projects/42/merge_requests/9/notes",
                 {"body": ITEM["data"]["title"]},
             ),
+            ("project", {"operation": "projects"}, "GET", "projects", None),
+            ("project", {"operation": "getProject", "project": "42"}, "GET", "projects/42", None),
+            ("project", {"operation": "groupMembers", "group": "7"}, "GET", "groups/7/members", None),
+            ("project", {"operation": "currentUser"}, "GET", "user", None),
             (
                 "repository",
                 {"operation": "getBranch", "project": "42", "branch": "foo/bar"},
@@ -445,8 +452,9 @@ def check(api, args):
                 (CREATE, bearer, credential),
                 (dict(MERGES, baseUrl=ORIGIN + "/team"), nested, connection),
             ]:
+                target = kinds["merge_requests"] if config.get("operation") == "pullRequests" else kind
                 api.migration(
-                    call, [(NATIVE, selected), (kind, replacement)], config, activation
+                    call, [(NATIVE, selected), (target, replacement)], config, activation
                 )
             assert not calls
             assert before == snapshot()

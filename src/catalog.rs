@@ -16,6 +16,11 @@ pub struct Route {
 }
 
 impl Route {
+    // A leading slash is relative to /api/v4. Other paths are relative to a project.
+    pub fn needs_project(&self) -> bool {
+        !self.path.starts_with('/')
+    }
+
     pub fn fields(&self) -> impl Iterator<Item = &'static str> {
         self.path.split('/').filter_map(|s| s.strip_prefix(':'))
     }
@@ -49,61 +54,88 @@ macro_rules! routes {
 
 pub const NODES: &[Node] = &[
     Node {
-        kind: "gitlab.project",
-        name: "GitLab",
-        description: "Manage issues, merge requests, members, labels and milestones.",
+        kind: "gitlab.issues",
+        name: "GitLab Issues",
+        description: "Manage issues, comments, links and time tracking.",
         routes: routes! {
-            LIST issues "Issues · List" "issues";
-            GET getIssue "Issues · Get" "issues/:issueIid";
-            POST createIssue "Issues · Create" "issues";
-            PUT updateIssue "Issues · Update" "issues/:issueIid";
-            PUT closeIssue "Issues · Close" "issues/:issueIid";
-            PUT reopenIssue "Issues · Reopen" "issues/:issueIid";
-            DELETE deleteIssue "Issues · Delete" "issues/:issueIid";
-            LIST issueNotes "Issues · List comments" "issues/:issueIid/notes";
-            POST createIssueNote "Issues · Add comment" "issues/:issueIid/notes";
-            PUT updateIssueNote "Issues · Update comment" "issues/:issueIid/notes/:noteId";
-            DELETE deleteIssueNote "Issues · Delete comment" "issues/:issueIid/notes/:noteId";
-            LIST issueLinks "Issues · List links" "issues/:issueIid/links";
-            POST createIssueLink "Issues · Link" "issues/:issueIid/links";
-            POST moveIssue "Issues · Move" "issues/:issueIid/move";
-            POST subscribeIssue "Issues · Subscribe" "issues/:issueIid/subscribe";
-            POST unsubscribeIssue "Issues · Unsubscribe" "issues/:issueIid/unsubscribe";
-            GET issueTimeStats "Issues · Time statistics" "issues/:issueIid/time_stats";
-            POST addSpentTime "Issues · Add spent time" "issues/:issueIid/add_spent_time";
-            POST setTimeEstimate "Issues · Set estimate" "issues/:issueIid/time_estimate";
-            LIST pullRequests "Merge requests · List" "merge_requests";
-            GET getMergeRequest "Merge requests · Get" "merge_requests/:mergeRequestIid";
-            POST createMergeRequest "Merge requests · Create" "merge_requests";
-            PUT updateMergeRequest "Merge requests · Update" "merge_requests/:mergeRequestIid";
-            PUT closeMergeRequest "Merge requests · Close" "merge_requests/:mergeRequestIid";
-            PUT reopenMergeRequest "Merge requests · Reopen" "merge_requests/:mergeRequestIid";
-            PUT mergeMergeRequest "Merge requests · Merge" "merge_requests/:mergeRequestIid/merge";
-            POST approveMergeRequest "Merge requests · Approve" "merge_requests/:mergeRequestIid/approve";
-            POST unapproveMergeRequest "Merge requests · Revoke approval" "merge_requests/:mergeRequestIid/unapprove";
-            GET mergeRequestApprovals "Merge requests · Approval state" "merge_requests/:mergeRequestIid/approval_state";
-            LIST mergeRequestDiffs "Merge requests · Diffs" "merge_requests/:mergeRequestIid/diffs";
-            LIST mergeRequestCommits "Merge requests · Commits" "merge_requests/:mergeRequestIid/commits";
-            LIST mergeRequestPipelines "Merge requests · Pipelines" "merge_requests/:mergeRequestIid/pipelines";
-            LIST mergeRequestNotes "Merge requests · List comments" "merge_requests/:mergeRequestIid/notes";
-            POST createMergeRequestNote "Merge requests · Add comment" "merge_requests/:mergeRequestIid/notes";
-            PUT updateMergeRequestNote "Merge requests · Update comment" "merge_requests/:mergeRequestIid/notes/:noteId";
-            LIST mergeRequestDiscussions "Merge requests · Discussions" "merge_requests/:mergeRequestIid/discussions";
-            POST createMergeRequestDiscussion "Merge requests · Start discussion" "merge_requests/:mergeRequestIid/discussions";
-            POST replyMergeRequestDiscussion "Merge requests · Reply to discussion" "merge_requests/:mergeRequestIid/discussions/:discussion/notes";
-            PUT resolveMergeRequestDiscussion "Merge requests · Resolve discussion" "merge_requests/:mergeRequestIid/discussions/:discussion";
-            PUT rebaseMergeRequest "Merge requests · Rebase" "merge_requests/:mergeRequestIid/rebase";
-            LIST mergeRequestIssues "Merge requests · Issues closed by merge" "merge_requests/:mergeRequestIid/closes_issues";
-            GET getProject "Project · Get" "";
-            PUT updateProject "Project · Update" "";
-            POST archiveProject "Project · Archive" "archive";
-            POST unarchiveProject "Project · Unarchive" "unarchive";
-            LIST projectEvents "Project · Events" "events";
-            LIST members "Members · List direct members" "members";
-            GET getMember "Members · Get" "members/:userId";
-            POST addMember "Members · Add" "members";
-            PUT updateMember "Members · Update" "members/:userId";
-            DELETE removeMember "Members · Remove" "members/:userId";
+            LIST issues "List issues" "issues";
+            GET getIssue "Get issue" "issues/:issueIid";
+            POST createIssue "Create issue" "issues";
+            PUT updateIssue "Update issue" "issues/:issueIid";
+            PUT closeIssue "Close issue" "issues/:issueIid";
+            PUT reopenIssue "Reopen issue" "issues/:issueIid";
+            POST moveIssue "Move issue" "issues/:issueIid/move";
+            DELETE deleteIssue "Delete issue" "issues/:issueIid";
+            LIST issueNotes "List comments" "issues/:issueIid/notes";
+            POST createIssueNote "Add comment" "issues/:issueIid/notes";
+            PUT updateIssueNote "Update comment" "issues/:issueIid/notes/:noteId";
+            DELETE deleteIssueNote "Delete comment" "issues/:issueIid/notes/:noteId";
+            LIST issueLinks "List linked issues" "issues/:issueIid/links";
+            POST createIssueLink "Link issue" "issues/:issueIid/links";
+            POST subscribeIssue "Subscribe to issue" "issues/:issueIid/subscribe";
+            POST unsubscribeIssue "Unsubscribe from issue" "issues/:issueIid/unsubscribe";
+            GET issueTimeStats "Get time statistics" "issues/:issueIid/time_stats";
+            POST addSpentTime "Add spent time" "issues/:issueIid/add_spent_time";
+            POST setTimeEstimate "Set time estimate" "issues/:issueIid/time_estimate";
+        },
+    },
+    Node {
+        kind: "gitlab.merge_requests",
+        name: "GitLab Merge Requests",
+        description: "Review changes, manage discussions, approve and merge requests.",
+        routes: routes! {
+            LIST pullRequests "List merge requests" "merge_requests";
+            GET getMergeRequest "Get merge request" "merge_requests/:mergeRequestIid";
+            POST createMergeRequest "Create merge request" "merge_requests";
+            PUT updateMergeRequest "Update merge request" "merge_requests/:mergeRequestIid";
+            PUT closeMergeRequest "Close merge request" "merge_requests/:mergeRequestIid";
+            PUT reopenMergeRequest "Reopen merge request" "merge_requests/:mergeRequestIid";
+            PUT mergeMergeRequest "Merge" "merge_requests/:mergeRequestIid/merge";
+            PUT rebaseMergeRequest "Rebase" "merge_requests/:mergeRequestIid/rebase";
+            POST approveMergeRequest "Approve" "merge_requests/:mergeRequestIid/approve";
+            POST unapproveMergeRequest "Revoke approval" "merge_requests/:mergeRequestIid/unapprove";
+            GET mergeRequestApprovals "Get approval state" "merge_requests/:mergeRequestIid/approval_state";
+            LIST mergeRequestDiffs "List diffs" "merge_requests/:mergeRequestIid/diffs";
+            LIST mergeRequestCommits "List commits" "merge_requests/:mergeRequestIid/commits";
+            LIST mergeRequestPipelines "List pipelines" "merge_requests/:mergeRequestIid/pipelines";
+            LIST mergeRequestIssues "List issues closed by merge" "merge_requests/:mergeRequestIid/closes_issues";
+            LIST mergeRequestNotes "List comments" "merge_requests/:mergeRequestIid/notes";
+            POST createMergeRequestNote "Add comment" "merge_requests/:mergeRequestIid/notes";
+            PUT updateMergeRequestNote "Update comment" "merge_requests/:mergeRequestIid/notes/:noteId";
+            LIST mergeRequestDiscussions "List discussions" "merge_requests/:mergeRequestIid/discussions";
+            POST createMergeRequestDiscussion "Start discussion" "merge_requests/:mergeRequestIid/discussions";
+            POST replyMergeRequestDiscussion "Reply to discussion" "merge_requests/:mergeRequestIid/discussions/:discussion/notes";
+            PUT resolveMergeRequestDiscussion "Resolve discussion" "merge_requests/:mergeRequestIid/discussions/:discussion";
+        },
+    },
+    Node {
+        kind: "gitlab.project",
+        name: "GitLab Projects & Groups",
+        description: "Manage projects, groups, members, labels, milestones and boards. Look up users.",
+        routes: routes! {
+            LIST projects "Projects · List or search" "/projects";
+            GET getProject "Projects · Get" "";
+            POST createProject "Projects · Create" "/projects";
+            PUT updateProject "Projects · Update" "";
+            POST archiveProject "Projects · Archive" "archive";
+            POST unarchiveProject "Projects · Unarchive" "unarchive";
+            LIST projectEvents "Projects · List events" "events";
+            LIST members "Project members · List direct members" "members";
+            GET getMember "Project members · Get" "members/:userId";
+            POST addMember "Project members · Add" "members";
+            PUT updateMember "Project members · Update" "members/:userId";
+            DELETE removeMember "Project members · Remove" "members/:userId";
+            LIST groups "Groups · List or search" "/groups";
+            GET getGroup "Groups · Get" "/groups/:group";
+            LIST groupProjects "Groups · List projects" "/groups/:group/projects";
+            LIST groupMembers "Group members · List direct members" "/groups/:group/members";
+            GET getGroupMember "Group members · Get" "/groups/:group/members/:userId";
+            POST addGroupMember "Group members · Add" "/groups/:group/members";
+            PUT updateGroupMember "Group members · Update" "/groups/:group/members/:userId";
+            DELETE removeGroupMember "Group members · Remove" "/groups/:group/members/:userId";
+            GET currentUser "Users · Get current user" "/user";
+            GET getUser "Users · Get" "/users/:userId";
+            LIST users "Users · List or search" "/users";
             LIST labels "Labels · List" "labels";
             POST createLabel "Labels · Create" "labels";
             PUT updateLabel "Labels · Update" "labels/:labelId";
@@ -196,29 +228,16 @@ pub const NODES: &[Node] = &[
     },
     Node {
         kind: "gitlab.api",
-        name: "GitLab API",
-        description: "Query users, projects and groups or call a custom GitLab REST endpoint.",
+        name: "GitLab Custom Request",
+        description: "Call a GitLab REST endpoint or search across GitLab.",
         routes: routes! {
-            GET currentUser "Users · Current user" "user";
-            GET getUser "Users · Get" "users/:userId";
-            LIST users "Users · List or search" "users";
-            LIST projects "Projects · List or search" "projects";
-            POST createProject "Projects · Create" "projects";
-            LIST groups "Groups · List or search" "groups";
-            GET getGroup "Groups · Get" "groups/:group";
-            LIST groupProjects "Groups · Projects" "groups/:group/projects";
-            LIST groupMembers "Groups · Members" "groups/:group/members";
-            GET getGroupMember "Groups · Get member" "groups/:group/members/:userId";
-            POST addGroupMember "Groups · Add member" "groups/:group/members";
-            PUT updateGroupMember "Groups · Update member" "groups/:group/members/:userId";
-            DELETE removeGroupMember "Groups · Remove member" "groups/:group/members/:userId";
-            LIST search "Search (query: scope, search)" "search";
-            CUSTOM request "Custom REST request" ":path";
+            CUSTOM request "Custom REST request" "/:path";
+            LIST search "Global search (query: scope, search)" "/search";
         },
     },
     Node {
         kind: "gitlab.download",
-        name: "GitLab Download",
+        name: "GitLab Binary Download",
         description: "Download raw files, repository archives or CI artifacts to worker storage.",
         routes: routes! {
             GET rawFile "Raw file (query: ref)" "repository/files/:filePath/raw";
@@ -272,8 +291,19 @@ impl Node {
                 .map(|v| json!({"value":v,"label":v}))
                 .into();
             fields.push(json!({"name":"method","label":"Method","type":"select","options":methods,"default":"GET","runtimeExpression":false,"showIf":{"operation":["request"]}}));
-        } else {
-            fields.push(json!({"name":"project","label":"Project ID or group/project path","type":"string","expression":true,"required":true}));
+        }
+        let project_ops: Vec<_> = self
+            .routes
+            .iter()
+            .filter(|r| r.needs_project())
+            .map(|r| r.id)
+            .collect();
+        if !project_ops.is_empty() {
+            let mut field = json!({"name":"project","label":"Project ID or group/project path","type":"string","expression":true,"required":true});
+            if project_ops.len() != self.routes.len() {
+                field["showIf"] = json!({"operation":project_ops});
+            }
+            fields.push(field);
         }
         for &(name, label) in INPUTS {
             let ids: Vec<_> = self
@@ -309,7 +339,7 @@ impl Node {
                 .map(|r| r.id)
                 .collect();
             fields.push(json!({"name":"body","label":"JSON payload (ignored for GET)","type":"code","expression":true,"default":"{}","showIf":{"operation":writes}}));
-            if self.kind == "gitlab.project" {
+            if self.kind == "gitlab.issues" {
                 for (name, label) in [
                     ("title", "Title"),
                     ("description", "Description"),
@@ -320,6 +350,8 @@ impl Node {
                 ] {
                     fields.push(json!({"name":name,"label":label,"type":"string","expression":true,"showIf":{"operation":["createIssue","updateIssue"]}}));
                 }
+            }
+            if self.kind == "gitlab.merge_requests" {
                 fields.push(json!({"name":"expectedSha","label":"Expected commit SHA","type":"string","expression":true,"showIf":{"operation":["mergeMergeRequest","approveMergeRequest"]}}));
             }
             fields.push(json!({"name":"pages","label":"Maximum pages (1–10)","type":"string","default":"1","runtimeExpression":false,"showIf":{"operation":lists}}));
@@ -331,7 +363,7 @@ impl Node {
             kind: self.kind.into(),
             display_name: self.name.into(),
             description: self.description.into(),
-            category: "Integrations".into(),
+            category: "GitLab".into(),
             icon: "git-merge".into(),
             inputs: vec!["main".into()],
             outputs: vec!["main".into()],

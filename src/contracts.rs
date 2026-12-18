@@ -14,9 +14,11 @@ fn build(kind: &str, mut config: Value) -> Result<(Endpoint, host::HttpRequest),
 #[test]
 fn every_editor_operation_builds_a_request() {
     let mut kinds = HashSet::new();
+    let mut operations = HashSet::new();
     for node in NODES {
         assert!(kinds.insert(node.kind));
         let descriptor = node.descriptor();
+        assert_eq!(descriptor.category, "GitLab");
         assert!(!descriptor.automatic_retry);
         assert!(descriptor.config_schema.len() < 32768);
         let schema: Value = serde_json::from_str(&descriptor.config_schema).unwrap();
@@ -30,6 +32,7 @@ fn every_editor_operation_builds_a_request() {
         for option in fields[0]["options"].as_array().unwrap() {
             let id = option["value"].as_str().unwrap();
             assert!(ids.insert(id));
+            assert!(operations.insert(id.to_owned()));
             let mut cfg = json!({"operation":id,"project":"g/r","baseUrl":"https://stale.example",
                     "credential":{"origin":"https://git.example","url":"https://git.example/sub"}});
             for f in fields {
@@ -51,9 +54,13 @@ fn every_editor_operation_builds_a_request() {
             let (endpoint, req) = build(node.kind, cfg).unwrap_or_else(|e| panic!("{id}: {e}"));
             assert!(req.url.starts_with("https://git.example/sub/api/v4/"));
             assert!(!req.url.contains(':') || !req.url[8..].contains(':'));
-            if node.kind != "gitlab.api" {
-                assert!(req.url.contains("/projects/g%2Fr"));
-            }
+            let project_visible = fields.iter().any(|f| {
+                f["name"] == "project"
+                    && f["showIf"]["operation"]
+                        .as_array()
+                        .is_none_or(|ops| ops.contains(&json!(id)))
+            });
+            assert_eq!(req.url.contains("/projects/g%2Fr"), project_visible, "{id}");
             assert_eq!(req.method, endpoint.method);
             assert_eq!(
                 req.body.is_some(),
@@ -63,6 +70,8 @@ fn every_editor_operation_builds_a_request() {
         }
         assert_eq!(ids.len(), node.routes.len());
     }
+    assert_eq!(kinds.len(), 7);
+    assert_eq!(operations.len(), 144);
 }
 
 #[test]
@@ -105,7 +114,7 @@ fn custom_request_is_confined_to_api_root() {
 fn state_changes_ignore_hidden_inputs() {
     for (id, event) in [("closeIssue", "close"), ("reopenIssue", "reopen")] {
         let (_, req) = build(
-            "gitlab.project",
+            "gitlab.issues",
             json!({"operation":id,"project":"42","issueIid":"7","body":"{","pages":"99"}),
         )
         .unwrap();
@@ -115,7 +124,7 @@ fn state_changes_ignore_hidden_inputs() {
             json!({"state_event":event})
         );
     }
-    let (_,req)=build("gitlab.project",json!({"operation":"createIssue","project":"42","title":"test","assignee_ids":"1, 2","body":"{\"confidential\":true}"})).unwrap();
+    let (_,req)=build("gitlab.issues",json!({"operation":"createIssue","project":"42","title":"test","assignee_ids":"1, 2","body":"{\"confidential\":true}"})).unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(&req.body.unwrap()).unwrap(),
         json!({"title":"test","assignee_ids":[1,2],"confidential":true})
@@ -124,7 +133,7 @@ fn state_changes_ignore_hidden_inputs() {
 
 #[test]
 fn pages_follow_only_numeric_cursors_and_keep_filters() {
-    let (ep,req)=build("gitlab.project",json!({"project":"42","pages":"2","output":"items","query":[{"name":"labels","value":"a"},{"name":"labels","value":"b"}]})).unwrap();
+    let (ep,req)=build("gitlab.issues",json!({"project":"42","pages":"2","output":"items","query":[{"name":"labels","value":"a"},{"name":"labels","value":"b"}]})).unwrap();
     let mut n = 0;
     let rows = response::fetch(&ep, req, |r| {
         n += 1;
@@ -139,7 +148,7 @@ fn pages_follow_only_numeric_cursors_and_keep_filters() {
     })
     .unwrap();
     assert_eq!(rows, [r#"{"iid":1}"#, r#"{"iid":2}"#]);
-    assert!(build("gitlab.project", json!({"project":"42","pages":"11"})).is_err());
+    assert!(build("gitlab.issues", json!({"project":"42","pages":"11"})).is_err());
 }
 
 #[test]
