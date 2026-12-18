@@ -35,7 +35,7 @@
           },
           {
             "id": "read",
-            "type": "tenantpkg.gitlab.gitlab.project@0.1.0:6db7c4841ea061021ba808aacdead621ce998eb421ff69203136fbcc06b82ffa",
+            "type": "tenantpkg.gitlab.gitlab.project@1.0.0:f42031366ff2c2f03a035e4e35a5f22325363952102b2d544630506edaaf390c",
             "position": {
               "x": 270,
               "y": 0

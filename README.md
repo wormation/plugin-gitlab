@@ -1,20 +1,34 @@
 # GitLab for Wormation
 
-`gitlab.project` lists issues, creates issues and lists merge requests.
-Upgrade all Wormation servers and workers to a release **newer than v0.32.0**
-with `gitlab-api` support and activate protocol 0.3 before installation.
+Version 1.0.0 provides five nodes under **Integrations**:
+
+| Node | Kind | Use it for |
+| --- | --- | --- |
+| GitLab | `gitlab.project` | Issues, merge requests, reviews, time tracking, members, labels, milestones and boards |
+| GitLab Repository | `gitlab.repository` | Files, branches, commits, statuses, tags and releases |
+| GitLab CI/CD | `gitlab.cicd` | Pipelines, tests, jobs, environments, deployments and schedules |
+| GitLab API | `gitlab.api` | Users, groups, projects, search and custom REST calls |
+| GitLab Download | `gitlab.download` | Raw files, repository ZIPs and job artifacts |
+
+Use protocol 0.3 servers and workers supporting `gitlab-api`, `paged-reads`,
+`http-body-10m`, `binary-download` and `download-envelope`. The local test
+reference is Wormation `6be59d2`. The package uses the existing `gitlabApi`
+credential. Review grants when upgrading; older pinned flows stay on their version.
 Verify the release SHA-256 and signature according to your installation policy.
 
 ## Connect
 
 1. Approve the exact instance host (`gitlab.com` by default), HTTP credential
-   access and the `gitlab-api` operation for the installed kind. For private
+   access and the `gitlab-api` operation for each kind you need. Approve
+   `binary-download` separately for GitLab Download. The API node can call
+   any REST endpoint allowed by the token, including administrative writes.
+   Use a narrowly scoped account and approve this node selectively. For private
    addresses the installation administrator must also allow the destination
    network for your tenant.
 2. Set a fixed HTTPS instance URL such as `https://gitlab.com` or
    `https://git.example.org/team`, without `/api/v4`. Bind a GitLab API
    credential (`gitlabApi`) with that exact base and a token authorized for
-   the project. Use `read_api` for reads or `api` for creation. The worker
+   the project. Use `read_api` for reads or `api` for writes. The worker
    injects `PRIVATE-TOKEN`. Compatible HTTP credentials such as HTTP Bearer
    must match the origin. Marketplace registration grants no workflow access.
 3. Import `smoke.json`, bind the GitLab credential and provide an item like
@@ -23,14 +37,61 @@ Verify the release SHA-256 and signature according to your installation policy.
 
 ## Operations and migration
 
-`issues` (default) and `pullRequests` (merge requests) return one page per
+`issues` (default) and `pullRequests` (merge requests) default to one page per
 input. Supply ordered query pairs such as `page` and `per_page`. Read
 `{{ $json.body[0].iid }}` and use `{{ $json.headers['x-next-page'] }}` for
 the next page when present. Outputs contain `status`, `headers` and `body`.
 
 `createIssue` posts one JSON payload per item, e.g. `{"title":"Fix the build"}`
-or `{{ $json.data }}`. The default payload is `{}`. Check GitLab before
-retrying an uncertain write; retries can create duplicates.
+or `{{ $json.data }}`. The default payload is `{}`. Nonempty structured
+fields override matching JSON keys. Use the JSON field for additional
+options or to clear a value explicitly. Automatic retries are disabled on
+all five nodes. Check GitLab before retrying an uncertain write; retries
+can create duplicates. Use an explicit error branch for retrying reads.
+
+### Examples
+
+Select the operation in the editor. These examples show stored configuration
+without the credential. Supply the connection separately. The [operation
+catalog](src/catalog.rs) lists all IDs, HTTP methods and route parameters.
+
+| Task | Configuration |
+| --- | --- |
+| Comment on a merge request | `{"operation":"createMergeRequestNote","project":"team/app","mergeRequestIid":"{{ $json.iid }}","comment":"Reviewed by CI"}` |
+| Review code | `{"operation":"mergeRequestDiffs","project":"team/app","mergeRequestIid":"7","output":"items"}` |
+| Read a repository file | `{"operation":"getFile","project":"42","filePath":"config/app.json","query":[{"name":"ref","value":"main"}]}` |
+| Start a pipeline | `{"operation":"createPipeline","project":"42","ref":"main","variables":"[{\"key\":\"STAGE\",\"value\":\"demo\"}]"}` |
+| List projects in a group | `{"operation":"groupProjects","group":"org/team","pages":"5","output":"items"}` |
+| Custom API call | `{"operation":"request","method":"GET","path":"/projects/42/statistics"}` |
+| Download job artifacts | `{"operation":"downloadArtifacts","project":"42","jobId":"123"}` |
+
+Use project-local IIDs for issues and merge requests. Supply `expectedSha`
+when merging or approving a specific revision. Repository paths, branch
+names and group paths are raw strings; the node encodes them. For custom
+requests, use an unescaped slash-prefixed path relative to `/api/v4` and
+numeric project IDs. Put filters in `query`. Absolute URLs, encoded paths,
+dot segments, fragments and inline queries are rejected. Consult the
+[GitLab REST API](https://docs.gitlab.com/api/rest/) for payload keys,
+required parameters, permissions, version and subscription restrictions.
+
+### Responses and limits
+
+- List operations accept `pages` from `"1"` to `"10"`. The node follows
+  numeric `x-next-page` values only. Use `per_page` in `query` to change
+  page size. Multiple pages combine into one array with `pagesFetched` and
+  the last page's headers. Keyset links require manual pagination.
+- `output` defaults to `response`. `body` emits an object directly and
+  wraps arrays and scalar values in `{"body": ...}`. `items` emits a row
+  for each array element, preserving its source input. Empty lists emit
+  no rows in this mode.
+- Full responses include `rateLimit` when GitLab provides numeric headers.
+  `getFile` adds `text` for Base64-encoded UTF-8 files. `jobTrace` returns
+  text in `body`. Treat logs, files and variables as sensitive workflow data.
+- REST calls have a 10 MiB limit per input across pages, 1,024 inputs and
+  up to 1,024 HTTP requests per execution, subject to host time and output
+  limits. GitLab Download accepts up to 16 inputs and requests up to 64 MiB
+  per file. The worker returns a `binary` reference. Redirects to external
+  object storage are not followed.
 
 Review the draft replacement for `integration.gitlab` against the verified
 package pin. Check the project, instance, credential, query and JSON before

@@ -2,64 +2,71 @@ use serde_json::{Value, json};
 use url::Url;
 use wormation_plugin_sdk::guest_v3::{self as api, *};
 
-const KIND: &str = "gitlab.project";
+mod catalog;
+#[cfg(test)]
+mod contracts;
+mod parameters;
+mod response;
+use catalog::{NODES, Node, Route};
 const BASE: &str = "https://gitlab.com";
 const LIMIT: u32 = 10 * 1024 * 1024;
 struct GitLab;
 
 impl api::exports::wormation::node::node::Guest for GitLab {
     fn descriptors() -> Vec<Descriptor> {
-        vec![Descriptor{kind:KIND.into(),display_name:"GitLab".into(),category:"Integrations".into(),
-            description:"List or create issues and list merge requests in a GitLab project.".into(),
-            icon:"git-merge".into(),inputs:vec!["main".into()],outputs:vec!["main".into()],
-            dynamic_outputs:false,automatic_retry:true,requires:vec![Capability::Batch,Capability::Http,Capability::Expressions],
-            config_schema:json!({"forgeCredential":"gitlabApi","requiredHttpCredential":true,"httpBodyMiB":10,"fields":[
-                {"name":"operation","label":"Operation","type":"select","default":"issues","options":[
-                    {"value":"issues","label":"List issues"},
-                    {"value":"createIssue","label":"Create issue"},
-                    {"value":"pullRequests","label":"List merge requests"}
-                ],"runtimeExpression":false},
-                {"name":"baseUrl","label":"API base URL","type":"string","default":BASE,"runtimeExpression":false},
-                {"name":"project","label":"Project ID or group/project path","type":"string","expression":true,"required":true},
-                {"name":"query","label":"Query parameters","type":"keyValue","templateKeyValues":true,"expression":true},
-                {"name":"body","label":"JSON payload","type":"code","expression":true,"default":"{}","showIf":{"operation":["createIssue"]}}
-            ]}).to_string()}]
+        NODES.iter().map(Node::descriptor).collect()
     }
     fn output_ports(_: String, _: String) -> Vec<String> {
         vec!["main".into()]
     }
     fn execute(kind: String, ctx: Context) -> Result<NodeResult, NodeError> {
-        if kind != KIND || ctx.resumed {
+        let node = NODES
+            .iter()
+            .find(|n| n.kind == kind)
+            .ok_or_else(|| NodeError::Config("Unknown GitLab node".into()))?;
+        if ctx.resumed {
             return Err(NodeError::Config(
                 "Expected a fresh GitLab invocation".into(),
             ));
         }
-        let batch = ctx
-            .batch
-            .ok_or_else(|| NodeError::Config("Expected a batch window".into()))?;
+        let offset = match ctx.batch {
+            Some(batch) => batch.offset,
+            None if node.download() => 0,
+            None => return Err(NodeError::Config("Expected a batch window".into())),
+        };
         let config: Value = serde_json::from_str(&ctx.config)
             .map_err(|_| NodeError::Config("Invalid configuration".into()))?;
-        let endpoint = validate(&config).map_err(NodeError::Config)?;
+        let endpoint = validate(node, &config).map_err(NodeError::Config)?;
         let mut rows = Vec::new();
         for port in ctx.inputs.iter().filter(|p| p.port == "main") {
             let items: Vec<serde::de::IgnoredAny> = serde_json::from_str(&port.items)
                 .map_err(|_| NodeError::Config("Invalid input".into()))?;
+            if node.download() && items.len() > 16 {
+                return Err(NodeError::Config("Download accepts up to 16 items".into()));
+            }
             for index in 0..items.len() {
                 let source = Source {
                     port: "main".into(),
-                    index: batch.offset + index as u32,
+                    index: offset + index as u32,
                 };
                 let result = request(&endpoint, &config, |field| {
                     serde_json::from_str(&host::render(field, &source)?)
                         .map_err(|_| format!("Invalid {field}"))
                 })
-                .and_then(|req| host::http_fetch(&req))
-                .and_then(envelope);
+                .and_then(|req| {
+                    if node.download() {
+                        host::download(&req).map(|item| vec![item])
+                    } else {
+                        response::fetch(&endpoint, req, host::http_fetch)
+                    }
+                });
                 match result {
-                    Ok(item) => rows.push(Outcome::Item(OutputItem {
-                        port: "main".into(),
-                        item,
-                        origin: Some(source),
+                    Ok(items) => rows.extend(items.into_iter().map(|item| {
+                        Outcome::Item(OutputItem {
+                            port: "main".into(),
+                            item,
+                            origin: Some(source.clone()),
+                        })
                     })),
                     Err(message) => {
                         rows.push(Outcome::Failure(ItemError {
@@ -80,11 +87,22 @@ api::export_v3!(GitLab with_types_in api);
 
 struct Endpoint {
     base: Url,
+    node: &'static Node,
     method: &'static str,
-    resource: &'static str,
+    route: &'static Route,
+    pages: u8,
+    output: &'static str,
 }
 
-fn validate(config: &Value) -> Result<Endpoint, String> {
+fn fixed<'a>(config: &'a Value, key: &str, default: &'a str) -> Result<&'a str, String> {
+    match config.get(key) {
+        None => Ok(default),
+        Some(Value::String(s)) => Ok(s),
+        _ => Err(format!("Expected fixed {key}")),
+    }
+}
+
+fn validate(node: &'static Node, config: &Value) -> Result<Endpoint, String> {
     // Match the host's forge root grammar before URL normalization.
     let raw = match &config["baseUrl"] {
         Value::Null => BASE,
@@ -110,19 +128,49 @@ fn validate(config: &Value) -> Result<Endpoint, String> {
             "Use a fixed HTTPS GitLab instance without credentials, query or fragment".into(),
         );
     }
-    if config["project"].as_str().is_none_or(str::is_empty) {
+    if node.kind != "gitlab.api" && config["project"].as_str().is_none_or(str::is_empty) {
         return Err("fill in `project`".into());
     }
-    let (method, resource) = match config["operation"].as_str().unwrap_or("issues") {
-        "issues" => ("GET", "issues"),
-        "createIssue" => ("POST", "issues"),
-        "pullRequests" => ("GET", "merge_requests"),
-        _ => return Err("select a supported operation".into()),
+    let id = fixed(config, "operation", node.routes[0].id)?;
+    let route = node
+        .routes
+        .iter()
+        .find(|r| r.id == id)
+        .ok_or("select a supported operation")?;
+    let method = if route.method == "CUSTOM" {
+        let method = fixed(config, "method", "GET")?;
+        ["GET", "POST", "PUT", "PATCH", "DELETE"]
+            .into_iter()
+            .find(|m| *m == method)
+            .ok_or("Unsupported method")?
+    } else {
+        route.method
+    };
+    let pages = if route.list {
+        fixed(config, "pages", "1")?
+            .parse::<u8>()
+            .ok()
+            .filter(|n| (1..=10).contains(n))
+            .ok_or("Expected 1–10 pages")?
+    } else {
+        1
+    };
+    let output = if node.download() {
+        "response"
+    } else {
+        let mode = fixed(config, "output", "response")?;
+        ["response", "body", "items"]
+            .into_iter()
+            .find(|m| *m == mode)
+            .ok_or("Invalid output mode")?
     };
     Ok(Endpoint {
         base,
+        node,
+        route,
         method,
-        resource,
+        pages,
+        output,
     })
 }
 
@@ -134,23 +182,66 @@ fn text(value: &Value) -> String {
     }
 }
 
+fn segment(field: &str, value: Value) -> Result<String, String> {
+    let s = match value {
+        Value::String(s) => s,
+        Value::Number(n) => n.to_string(),
+        _ => return Err(format!("Expected {field}")),
+    };
+    if s.trim().is_empty()
+        || matches!(s.as_str(), "." | "..")
+        || s.contains('\\')
+        || s.chars().any(char::is_control)
+    {
+        return Err(format!("Invalid {field}"));
+    }
+    if (field.ends_with("Id") || field.ends_with("Iid")) && s.parse::<u64>().unwrap_or(0) == 0 {
+        return Err(format!("Expected positive {field}"));
+    }
+    Ok(s)
+}
+
 fn request(
     endpoint: &Endpoint,
     config: &Value,
     render: impl Fn(&str) -> Result<Value, String>,
 ) -> Result<host::HttpRequest, String> {
     let mut url = endpoint.base.clone();
-    let project = text(&render("project")?);
-    if matches!(project.as_str(), "" | "." | "..") {
-        return Err("API path segments cannot be empty or dot segments".into());
+    {
+        let mut path = url.path_segments_mut().map_err(|_| "Invalid GitLab URL")?;
+        path.pop_if_empty().extend(["api", "v4"]);
+        if endpoint.node.kind != "gitlab.api" {
+            path.push("projects")
+                .push(&segment("project", render("project")?)?);
+        }
+        for part in endpoint.route.path.split('/').filter(|s| !s.is_empty()) {
+            let Some(field) = part.strip_prefix(':') else {
+                path.push(part);
+                continue;
+            };
+            let s = segment(field, render(field)?)?;
+            if matches!(field, "path" | "artifactPath" | "filePath") {
+                let raw = if field == "path" {
+                    if s.contains(['?', '#', '%', ':']) {
+                        return Err(
+                            "Use an unescaped relative API path and separate query pairs".into(),
+                        );
+                    }
+                    s.strip_prefix('/').ok_or("API path must start with /")?
+                } else {
+                    &s
+                };
+                if raw.split('/').any(|p| matches!(p, "" | "." | "..")) {
+                    return Err(format!("Invalid {field}"));
+                }
+                if field != "filePath" {
+                    path.extend(raw.split('/'));
+                    continue;
+                }
+            }
+            path.push(&s);
+        }
     }
-    url.path_segments_mut().unwrap().pop_if_empty().extend([
-        "api",
-        "v4",
-        "projects",
-        &project,
-        endpoint.resource,
-    ]);
     let method = endpoint.method;
     if let Some(raw) = config["query"].as_array() {
         let rendered = render("query")?;
@@ -174,19 +265,14 @@ fn request(
         headers: vec![],
         body: None,
         timeout_ms: 30000,
-        max_response_bytes: LIMIT,
+        max_response_bytes: if endpoint.node.download() {
+            64 * 1024 * 1024
+        } else {
+            LIMIT
+        },
     };
-    if method == "POST" {
-        let raw = if config["body"].is_string() {
-            text(&render("body")?)
-        } else {
-            "{}".into()
-        };
-        let value: Value = if raw.trim().is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_str(&raw).map_err(|_| "body is not valid JSON")?
-        };
+    if method != "GET" && (method != "DELETE" || endpoint.route.id == "request") {
+        let value = payload(endpoint.route.id, config, render)?;
         req.body = Some(value.to_string().into_bytes());
         req.headers
             .push(("content-type".into(), "application/json".into()));
@@ -194,38 +280,77 @@ fn request(
     Ok(req)
 }
 
-fn envelope(reply: host::HttpResponse) -> Result<String, String> {
-    let body: Value = if reply.body.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&reply.body).map_err(|_| "response is not valid JSON")?
+fn payload(
+    id: &str,
+    config: &Value,
+    render: impl Fn(&str) -> Result<Value, String>,
+) -> Result<Value, String> {
+    match id {
+        "resolveMergeRequestDiscussion" => {
+            let mut value = json!({"resolved":true});
+            parameters::apply(id, config, &mut value, render)?;
+            return Ok(value);
+        }
+        "closeIssue" | "closeMergeRequest" => return Ok(json!({"state_event":"close"})),
+        "reopenIssue" | "reopenMergeRequest" => return Ok(json!({"state_event":"reopen"})),
+        _ => {}
+    }
+    let mut value = match config.get("body") {
+        None => json!({}),
+        Some(Value::String(_)) => match render("body")? {
+            Value::String(s) if s.trim().is_empty() => Value::Null,
+            Value::String(s) => serde_json::from_str(&s).map_err(|_| "body is not valid JSON")?,
+            v => v,
+        },
+        _ => return Err("Expected JSON payload template".into()),
     };
-    if !(200..300).contains(&reply.status) {
-        return Err(format!(
-            "request failed with status {}: {}",
-            reply.status,
-            String::from_utf8_lossy(&reply.body)
-                .chars()
-                .take(500)
-                .collect::<String>()
-        ));
+    let fields: &[&str] = match id {
+        "createIssue" | "updateIssue" => &[
+            "title",
+            "description",
+            "labels",
+            "due_date",
+            "assignee_ids",
+            "milestone_id",
+        ],
+        "mergeMergeRequest" | "approveMergeRequest" => &["expectedSha"],
+        _ => &[],
+    };
+    for &key in fields {
+        if config[key].as_str().is_none_or(str::is_empty) {
+            continue;
+        }
+        let s = text(&render(key)?);
+        if s.is_empty() {
+            continue;
+        }
+        let obj = value
+            .as_object_mut()
+            .ok_or("Structured fields require a JSON object")?;
+        let number = |v: &str| {
+            v.trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| format!("Invalid {key}"))
+        };
+        let data = match key {
+            "assignee_ids" => json!(s.split(',').map(number).collect::<Result<Vec<_>, _>>()?),
+            "milestone_id" => json!(number(&s)?),
+            _ => Value::String(s),
+        };
+        obj.insert(if key == "expectedSha" { "sha" } else { key }.into(), data);
     }
-    let mut headers = std::collections::BTreeMap::<String, String>::new();
-    for (name, value) in reply.headers {
-        headers
-            .entry(name)
-            .and_modify(|previous| {
-                previous.push_str(", ");
-                previous.push_str(&value);
-            })
-            .or_insert(value);
-    }
-    Ok(json!({"status":reply.status,"headers":headers,"body":body}).to_string())
+    parameters::apply(id, config, &mut value, render)?;
+    Ok(value)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn validate(config: &Value) -> Result<Endpoint, String> {
+        super::validate(&NODES[0], config)
+    }
     #[test]
     fn identifiers_are_single_segments() {
         let config = json!({"project":"app/a/My #1 %2F?"});
@@ -272,13 +397,15 @@ mod tests {
     }
     #[test]
     fn preserve_page_and_repeated_headers() {
-        let result = envelope(host::HttpResponse {
-            status: 200,
-            headers: vec![("x".into(), "a".into()), ("x".into(), "b".into())],
-            body: br#"[{"iid":1}]"#.to_vec(),
-        })
+        let item = response::envelope(
+            host::HttpResponse {
+                status: 200,
+                headers: vec![("x".into(), "a".into()), ("x".into(), "b".into())],
+                body: br#"[{"iid":1}]"#.to_vec(),
+            },
+            "issues",
+        )
         .unwrap();
-        let item: Value = serde_json::from_str(&result).unwrap();
         assert_eq!(item["headers"]["x"], "a, b");
         assert_eq!(item["body"][0]["iid"], 1);
     }

@@ -1,11 +1,27 @@
 id = "gitlab"
-version = "0.1.0"
-kinds = ["gitlab.project"]
+version = "1.0.0"
+kinds = ["gitlab.project", "gitlab.repository", "gitlab.cicd", "gitlab.api", "gitlab.download"]
 tenant_hosts = true
 http_credential = true
 icon = "git-merge"
 protocol = "0.3.0"
 
 [execution."gitlab.project"]
-automatic_retry = true
-requires = ["expressions", "batch", "http", "required-http-credential", "http-body-10m", "gitlab-api"]
+automatic_retry = false
+requires = ["expressions", "batch", "http", "required-http-credential", "http-body-10m", "gitlab-api", "paged-reads"]
+
+[execution."gitlab.repository"]
+automatic_retry = false
+requires = ["expressions", "batch", "http", "required-http-credential", "http-body-10m", "gitlab-api", "paged-reads"]
+
+[execution."gitlab.cicd"]
+automatic_retry = false
+requires = ["expressions", "batch", "http", "required-http-credential", "http-body-10m", "gitlab-api", "paged-reads"]
+
+[execution."gitlab.api"]
+automatic_retry = false
+requires = ["expressions", "batch", "http", "required-http-credential", "http-body-10m", "gitlab-api", "paged-reads"]
+
+[execution."gitlab.download"]
+automatic_retry = false
+requires = ["expressions", "http", "required-http-credential", "gitlab-api", "binary-download", "download-envelope"]
