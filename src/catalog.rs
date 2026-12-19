@@ -1,4 +1,5 @@
 use crate::{Capability, Descriptor, Value, json};
+use wormation_plugin_sdk::forms::{self, Field, option};
 
 pub struct Node {
     pub kind: &'static str,
@@ -278,13 +279,11 @@ impl Node {
     }
 
     pub fn descriptor(&self) -> Descriptor {
-        let options: Vec<_> = self
-            .routes
-            .iter()
-            .map(|r| json!({"value":r.id,"label":r.label}))
-            .collect();
+        let options: Vec<_> = self.routes.iter().map(|r| option(r.id, r.label)).collect();
         let mut fields = vec![
-            json!({"name":"operation","label":"Operation","type":"select","default":self.routes[0].id,"options":options,"runtimeExpression":false}),
+            Field::operation(options)
+                .default_value(self.routes[0].id)
+                .render(),
         ];
         if self.kind == "gitlab.api" {
             let methods: Vec<_> = ["GET", "POST", "PUT", "PATCH", "DELETE"]
@@ -316,7 +315,7 @@ impl Node {
                 fields.push(json!({"name":name,"label":label,"type":"string","expression":true,"required":true,"showIf":{"operation":ids}}));
             }
         }
-        fields.push(json!({"name":"query","label":"Query parameters","type":"keyValue","templateKeyValues":true,"expression":true}));
+        fields.push(Field::query_parameters("query").templates().render());
         let mut schema = json!({});
         let mut requires = vec![Capability::Http, Capability::Expressions];
         if self.download() {
@@ -370,7 +369,9 @@ impl Node {
             dynamic_outputs: false,
             automatic_retry: false,
             requires,
-            config_schema: schema.to_string(),
+            config_schema: forms::schema(schema)
+                .expect("valid route catalogue")
+                .to_string(),
         }
     }
 }

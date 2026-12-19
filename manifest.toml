@@ -1,5 +1,5 @@
 id = "gitlab"
-version = "3.0.0"
+version = "3.0.1"
 kinds = ["gitlab.issues", "gitlab.merge_requests", "gitlab.project", "gitlab.repository", "gitlab.cicd", "gitlab.api", "gitlab.download"]
 tenant_hosts = true
 icon = "git-merge"

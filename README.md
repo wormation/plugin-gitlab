@@ -1,6 +1,6 @@
 # GitLab for Wormation
 
-Version 3.0.0 provides seven nodes in the **GitLab** palette group:
+Version 3.0.1 provides seven nodes in the **GitLab** palette group:
 
 | Node | Kind | Use it for |
 | --- | --- | --- |
@@ -62,6 +62,8 @@ can create duplicates. Use an explicit error branch for retrying reads.
 Select the operation in the editor. These examples show stored configuration
 without the credential. Supply the connection separately. The [operation
 catalog](src/catalog.rs) lists all IDs, HTTP methods and route parameters.
+It uses SDK 0.3.0's `forms` feature for the operation selector and ordered
+query parameters. The `guest-v3` feature selects the execution protocol.
 
 | Task | Configuration |
 | --- | --- |
