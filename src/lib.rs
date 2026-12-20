@@ -1,4 +1,5 @@
 use serde_json::{Value, json};
+use std::cell::Cell;
 use url::Url;
 use wormation_plugin_sdk::guest_v3::{self as api, *};
 
@@ -19,70 +20,91 @@ impl api::exports::wormation::node::node::Guest for GitLab {
         vec!["main".into()]
     }
     fn execute(kind: String, ctx: Context) -> Result<NodeResult, NodeError> {
-        let node = NODES
-            .iter()
-            .find(|n| n.kind == kind)
-            .ok_or_else(|| NodeError::Config("Unknown GitLab node".into()))?;
-        if ctx.resumed {
-            return Err(NodeError::Config(
-                "Expected a fresh GitLab invocation".into(),
-            ));
+        execute_window(&kind, ctx, host::render, host::http_fetch, host::download)
+    }
+}
+api::export_v3!(GitLab with_types_in api);
+
+fn execute_window(
+    kind: &str,
+    ctx: Context,
+    render: impl Fn(&str, &Source) -> Result<String, String>,
+    mut send: impl FnMut(&host::HttpRequest) -> Result<host::HttpResponse, String>,
+    mut download: impl FnMut(&host::HttpRequest) -> Result<String, String>,
+) -> Result<NodeResult, NodeError> {
+    let node = NODES
+        .iter()
+        .find(|n| n.kind == kind)
+        .ok_or_else(|| NodeError::Config("Unknown GitLab node".into()))?;
+    if ctx.resumed {
+        return Err(NodeError::Config(
+            "Expected a fresh GitLab invocation".into(),
+        ));
+    }
+    let offset = match ctx.batch {
+        Some(batch) => batch.offset,
+        None if node.download() => 0,
+        None => return Err(NodeError::Config("Expected a batch window".into())),
+    };
+    let config: Value = serde_json::from_str(&ctx.config)
+        .map_err(|_| NodeError::Config("Invalid configuration".into()))?;
+    let endpoint = validate(node, &config).map_err(NodeError::Config)?;
+    // The v3 host reuses one guest instance for all windows of this execution.
+    thread_local! {
+        static OUTPUT: Cell<response::Budget> = Cell::default();
+    }
+    let mut budget = if offset == 0 {
+        response::Budget::default()
+    } else {
+        OUTPUT.get()
+    };
+    let mut rows = Vec::new();
+    for port in ctx.inputs.iter().filter(|p| p.port == "main") {
+        let items: Vec<serde::de::IgnoredAny> = serde_json::from_str(&port.items)
+            .map_err(|_| NodeError::Config("Invalid input".into()))?;
+        if node.download() && items.len() > 16 {
+            return Err(NodeError::Config("Download accepts up to 16 items".into()));
         }
-        let offset = match ctx.batch {
-            Some(batch) => batch.offset,
-            None if node.download() => 0,
-            None => return Err(NodeError::Config("Expected a batch window".into())),
-        };
-        let config: Value = serde_json::from_str(&ctx.config)
-            .map_err(|_| NodeError::Config("Invalid configuration".into()))?;
-        let endpoint = validate(node, &config).map_err(NodeError::Config)?;
-        let mut rows = Vec::new();
-        for port in ctx.inputs.iter().filter(|p| p.port == "main") {
-            let items: Vec<serde::de::IgnoredAny> = serde_json::from_str(&port.items)
-                .map_err(|_| NodeError::Config("Invalid input".into()))?;
-            if node.download() && items.len() > 16 {
-                return Err(NodeError::Config("Download accepts up to 16 items".into()));
-            }
-            for index in 0..items.len() {
-                let source = Source {
-                    port: "main".into(),
-                    index: offset + index as u32,
-                };
-                let result = request(&endpoint, &config, |field| {
-                    serde_json::from_str(&host::render(field, &source)?)
-                        .map_err(|_| format!("Invalid {field}"))
-                })
-                .and_then(|req| {
-                    if node.download() {
-                        host::download(&req).map(|item| vec![item])
-                    } else {
-                        response::fetch(&endpoint, req, host::http_fetch)
-                    }
-                });
-                match result {
-                    Ok(items) => rows.extend(items.into_iter().map(|item| {
-                        Outcome::Item(OutputItem {
-                            port: "main".into(),
-                            item,
-                            origin: Some(source.clone()),
-                        })
-                    })),
-                    Err(message) => {
-                        rows.push(Outcome::Failure(ItemError {
-                            origin: source,
-                            message,
-                        }));
-                        if !ctx.collect_item_errors {
-                            break;
-                        }
+        for index in 0..items.len() {
+            let source = Source {
+                port: "main".into(),
+                index: offset + index as u32,
+            };
+            let req = request(&endpoint, &config, |field| {
+                serde_json::from_str(&render(field, &source)?)
+                    .map_err(|_| format!("Invalid {field}"))
+            });
+            let result = match req {
+                Err(message) => Err(message),
+                Ok(req) if node.download() => download(&req).map(|item| vec![item]),
+                Ok(req) => match response::fetch(&endpoint, req, &mut send) {
+                    Ok(reply) => Ok(budget.output(endpoint.output, reply)?),
+                    Err(message) => Err(message),
+                },
+            };
+            match result {
+                Ok(items) => rows.extend(items.into_iter().map(|item| {
+                    Outcome::Item(OutputItem {
+                        port: "main".into(),
+                        item,
+                        origin: Some(source.clone()),
+                    })
+                })),
+                Err(message) => {
+                    rows.push(Outcome::Failure(ItemError {
+                        origin: source,
+                        message,
+                    }));
+                    if !ctx.collect_item_errors {
+                        break;
                     }
                 }
             }
         }
-        Ok(NodeResult::Output(rows))
     }
+    OUTPUT.set(budget);
+    Ok(NodeResult::Output(rows))
 }
-api::export_v3!(GitLab with_types_in api);
 
 struct Endpoint {
     base: Url,
@@ -156,8 +178,8 @@ fn validate(node: &'static Node, config: &Value) -> Result<Endpoint, String> {
     let output = if node.download() {
         "response"
     } else {
-        let mode = fixed(config, "output", "response")?;
-        ["response", "body", "items"]
+        let mode = fixed(config, "output", "data")?;
+        ["data", "response", "body", "items"]
             .into_iter()
             .find(|m| *m == mode)
             .ok_or("Invalid output mode")?

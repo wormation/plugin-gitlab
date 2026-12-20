@@ -23,6 +23,32 @@ fn every_editor_operation_builds_a_request() {
         assert!(descriptor.config_schema.len() < 32768);
         let schema: Value = serde_json::from_str(&descriptor.config_schema).unwrap();
         let fields = schema["fields"].as_array().unwrap();
+        let output = fields.iter().find(|f| f["name"] == "output");
+        assert!(fields.iter().all(|f| f["name"] != "useRawData"));
+        assert!(descriptor.requires.contains(&Capability::Http));
+        assert!(descriptor.requires.contains(&Capability::Expressions));
+        assert_eq!(descriptor.requires.len(), 3);
+        if node.download() {
+            assert!(output.is_none());
+            assert!(descriptor.requires.contains(&Capability::BinaryDownload));
+            assert_eq!(schema["downloadEnvelope"], true);
+        } else {
+            assert!(descriptor.requires.contains(&Capability::Batch));
+            assert_eq!(schema["httpBodyMiB"], 10);
+            assert_eq!(schema["pagedReads"], true);
+            let output = output.unwrap();
+            assert_eq!(output["default"], "data");
+            assert_eq!(output["runtimeExpression"], false);
+            assert_eq!(
+                output["options"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|o| o["value"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ["data", "response", "body", "items"]
+            );
+        }
         let mut names = HashSet::new();
         for field in fields {
             assert_ne!(field["name"], "baseUrl");
@@ -135,7 +161,7 @@ fn state_changes_ignore_hidden_inputs() {
 fn pages_follow_only_numeric_cursors_and_keep_filters() {
     let (ep,req)=build("gitlab.issues",json!({"project":"42","pages":"2","output":"items","query":[{"name":"labels","value":"a"},{"name":"labels","value":"b"}]})).unwrap();
     let mut n = 0;
-    let rows = response::fetch(&ep, req, |r| {
+    let reply = response::fetch(&ep, req, |r| {
         n += 1;
         if n == 2 {
             assert!(r.url.ends_with("?labels=a&labels=b&page=2"));
@@ -147,7 +173,13 @@ fn pages_follow_only_numeric_cursors_and_keep_filters() {
         })
     })
     .unwrap();
-    assert_eq!(rows, [r#"{"iid":1}"#, r#"{"iid":2}"#]);
+    assert_eq!(n, 2);
+    assert_eq!(
+        response::Budget::default()
+            .output(ep.output, reply)
+            .unwrap(),
+        [r#"{"iid":1}"#, r#"{"iid":2}"#]
+    );
     assert!(build("gitlab.issues", json!({"project":"42","pages":"11"})).is_err());
 }
 
@@ -170,4 +202,381 @@ fn text_files_traces_and_redacted_failures() {
     );
     let msg = response::envelope(reply(429, "<html>secret</html>"), "issues").unwrap_err();
     assert!(msg.contains("429") && msg.contains("60s") && !msg.contains("secret"));
+}
+
+fn reply(body: &str) -> host::HttpResponse {
+    host::HttpResponse {
+        status: 200,
+        headers: vec![],
+        body: body.as_bytes().to_vec(),
+    }
+}
+
+fn context(mut config: Value, offset: u32, count: usize, collect: bool) -> Context {
+    config["credential"] = json!({"url":"https://gitlab.com"});
+    Context {
+        node_id: "step".into(),
+        run_id: "fixture".into(),
+        batch: Some(BatchWindow { offset, total: 16 }),
+        config: config.to_string(),
+        inputs: vec![PortItems {
+            port: "main".into(),
+            items: json!(vec![json!({}); count]).to_string(),
+        }],
+        resumed: false,
+        collect_item_errors: collect,
+    }
+}
+
+// Supply exactly the expected HTTP calls. A missing request or retry fails the test.
+fn run(kind: &str, ctx: Context, replies: Vec<host::HttpResponse>) -> Result<Value, NodeError> {
+    let cfg: Value = serde_json::from_str(&ctx.config).unwrap();
+    let mut replies = replies.into_iter();
+    let result = execute_window(
+        kind,
+        ctx,
+        |name, _| Ok(cfg[name].to_string()),
+        |_| Ok(replies.next().expect("unexpected HTTP call")),
+        |_| panic!("unexpected download"),
+    );
+    assert_eq!(replies.len(), 0);
+    let NodeResult::Output(outcomes) = result? else {
+        panic!("unexpected suspension")
+    };
+    Ok(Value::Array(
+        outcomes
+            .into_iter()
+            .map(|outcome| match outcome {
+                Outcome::Item(item) => {
+                    assert_eq!(item.port, "main");
+                    let origin = item.origin.unwrap();
+                    assert_eq!(origin.port, "main");
+                    json!([
+                        origin.index,
+                        serde_json::from_str::<Value>(&item.item).unwrap()
+                    ])
+                }
+                Outcome::Failure(error) => {
+                    assert_eq!(error.origin.port, "main");
+                    json!([error.origin.index, error.message])
+                }
+            })
+            .collect(),
+    ))
+}
+
+#[test]
+fn direct_data_and_legacy_modes() {
+    let cfg = json!({"operation":"request","path":"/user"});
+    for (body, expected) in [
+        (
+            r#"{"id":7,"body":"note","headers":[],"status":"open"}"#,
+            json!([[0,{"id":7,"body":"note","headers":[],"status":"open"}]]),
+        ),
+        (
+            r#"{"items":[1,2],"next":"p"}"#,
+            json!([[0,{"items":[1,2],"next":"p"}]]),
+        ),
+        (
+            r#"[{"id":1},2,null,[3],2]"#,
+            json!([[0,{"id":1}],[0,{"value":2}],[0,{"value":null}],[0,{"value":[3]}],[0,{"value":2}]]),
+        ),
+        ("[]", json!([])),
+        ("null", json!([[0, {}]])),
+        ("", json!([[0, {}]])),
+        ("false", json!([[0,{"value":false}]])),
+        (r#""ok""#, json!([[0,{"value":"ok"}]])),
+    ] {
+        assert_eq!(
+            run(
+                "gitlab.api",
+                context(cfg.clone(), 0, 1, false),
+                vec![reply(body)]
+            )
+            .unwrap(),
+            expected
+        );
+    }
+    let mut cfg = cfg;
+    for (mode, expected) in [
+        (
+            "data",
+            json!([[0,{"id":7}],[0,{"value":null}],[0,{"value":[3]}],[2,{}]]),
+        ),
+        (
+            "items",
+            json!([[0,{"id":7}],[0,{"body":null}],[0,{"body":[3]}],[2,{"body":null}]]),
+        ),
+        (
+            "body",
+            json!([[0,{"body":[{"id":7},null,[3]]}],[1,{"body":[]}],[2,{"body":null}]]),
+        ),
+        (
+            "response",
+            json!([[0,{"status":200,"headers":{},"body":[{"id":7},null,[3]]}],[1,{"status":200,"headers":{},"body":[]}],[2,{"status":200,"headers":{},"body":null}]]),
+        ),
+    ] {
+        cfg["output"] = json!(mode);
+        assert_eq!(
+            run(
+                "gitlab.api",
+                context(cfg.clone(), 0, 3, false),
+                vec![reply(r#"[{"id":7},null,[3]]"#), reply("[]"), reply("null")]
+            )
+            .unwrap(),
+            expected
+        );
+    }
+    for bad in [
+        json!("unknown"),
+        json!("{{ $json.mode }}"),
+        json!(false),
+        Value::Null,
+    ] {
+        cfg["output"] = bad;
+        assert!(matches!(
+            run("gitlab.api", context(cfg.clone(), 0, 1, false), vec![]),
+            Err(NodeError::Config(_))
+        ));
+    }
+}
+
+#[test]
+fn empty_first_input_and_later_windows_retain_origins() {
+    let cfg = json!({"project":"42","operation":"pullRequests"});
+    let mut replies = vec![reply("[]"), reply(r#"[{"iid":7},{"iid":7}]"#)];
+    replies.extend((2..15).map(|_| reply("[]")));
+    assert_eq!(
+        run(
+            "gitlab.merge_requests",
+            context(cfg.clone(), 0, 15, false),
+            replies
+        )
+        .unwrap(),
+        json!([[1,{"iid":7}],[1,{"iid":7}]])
+    );
+    assert_eq!(
+        run(
+            "gitlab.merge_requests",
+            context(cfg, 15, 1, false),
+            vec![reply("[1,2]")]
+        )
+        .unwrap(),
+        json!([[15,{"value":1}],[15,{"value":2}]])
+    );
+}
+
+#[test]
+fn first_metadata_current_cursor_and_ordered_pages() {
+    let mut cfg = json!({"project":"42","pages":"5"});
+    let page = |status, next: &str, remaining: &str, body: &str| host::HttpResponse {
+        status,
+        headers: vec![
+            ("X-Next-Page".into(), next.into()),
+            ("RateLimit-Remaining".into(), remaining.into()),
+        ],
+        ..reply(body)
+    };
+    let pages = || {
+        vec![
+            page(200, "2", "9", r#"[{"iid":7}]"#),
+            page(201, "", "8", r#"[{"iid":8},{"iid":7}]"#),
+        ]
+    };
+    assert_eq!(
+        run("gitlab.issues", context(cfg.clone(), 0, 1, false), pages()).unwrap(),
+        json!([[0,{"iid":7}],[0,{"iid":8}],[0,{"iid":7}]])
+    );
+    cfg["output"] = json!("response");
+    assert_eq!(
+        run("gitlab.issues", context(cfg.clone(), 0, 1, false), pages()).unwrap(),
+        json!([[0,{"status":200,"headers":{"x-next-page":"2","ratelimit-remaining":"9"},"rateLimit":{"remaining":9},"pagesFetched":2,"body":[{"iid":7},{"iid":8},{"iid":7}]}]])
+    );
+    assert_eq!(
+        run(
+            "gitlab.issues",
+            context(cfg, 0, 1, false),
+            vec![page(200, "2", "9", "[]"), page(200, "2", "8", "[]")]
+        )
+        .unwrap(),
+        json!([[0, "GitLab pagination did not advance"]])
+    );
+}
+
+#[test]
+fn pages_share_ten_mib_per_input() {
+    let cfg = json!({"project":"42","pages":"2"});
+    for over in [false, true] {
+        let mut first = reply("[1]");
+        first.headers.push(("x-next-page".into(), "2".into()));
+        first
+            .body
+            .resize(LIMIT as usize - 3 + usize::from(over), b' ');
+        let output = run(
+            "gitlab.issues",
+            context(cfg.clone(), 0, 1, false),
+            vec![first, reply("[2]")],
+        )
+        .unwrap();
+        assert_eq!(
+            output,
+            if over {
+                json!([[0, "Combined GitLab pages exceed 10 MiB"]])
+            } else {
+                json!([[0,{"value":1}],[0,{"value":2}]])
+            }
+        );
+    }
+}
+
+#[test]
+fn stop_or_collect_write_failures_without_retrying() {
+    let cfg = json!({"project":"42","operation":"createIssue"});
+    let rate = || host::HttpResponse {
+        status: 429,
+        ..reply("secret")
+    };
+    let message = "GitLab HTTP 429: rate limit exceeded";
+    assert_eq!(
+        run(
+            "gitlab.issues",
+            context(cfg.clone(), 0, 3, false),
+            vec![rate()]
+        )
+        .unwrap(),
+        json!([[0, message]])
+    );
+    assert_eq!(
+        run(
+            "gitlab.issues",
+            context(cfg.clone(), 0, 3, true),
+            vec![rate(), reply("{"), reply(r#"{"iid":8}"#)]
+        )
+        .unwrap(),
+        json!([[0,message],[1,"response is not valid JSON"],[2,{"iid":8}]])
+    );
+    assert_eq!(
+        run("gitlab.issues", context(cfg, 15, 1, true), vec![rate()]).unwrap(),
+        json!([[15, message]])
+    );
+}
+
+#[test]
+fn file_and_trace_projections_depend_on_output() {
+    let file = json!({"operation":"getFile","project":"42","filePath":"file"});
+    let body = json!({"encoding":"base64","content":"aGk="});
+    let trace = json!({"operation":"jobTrace","project":"42","jobId":"1"});
+    assert_eq!(
+        run(
+            "gitlab.repository",
+            context(file.clone(), 0, 1, false),
+            vec![reply(&body.to_string())]
+        )
+        .unwrap(),
+        json!([[0, body]])
+    );
+    let mut full = file;
+    full["output"] = json!("response");
+    assert_eq!(
+        run(
+            "gitlab.repository",
+            context(full, 0, 1, false),
+            vec![reply(&body.to_string())]
+        )
+        .unwrap(),
+        json!([[0,{"body":body,"text":"hi","status":200,"headers":{}}]])
+    );
+    assert_eq!(
+        run(
+            "gitlab.cicd",
+            context(trace, 0, 2, false),
+            vec![reply("log\n"), reply("")]
+        )
+        .unwrap(),
+        json!([[0,{"value":"log\n"}],[1,{"value":""}]])
+    );
+}
+
+#[test]
+fn binary_reference_and_download_metadata_pass_through() {
+    let cfg = json!({"operation":"downloadArtifacts","project":"42","jobId":"1","output":"data"});
+    let mut ctx = context(cfg.clone(), 0, 1, false);
+    ctx.batch = None;
+    let binary = json!({"binary":{"id":"fixture","size":12},"status":200,"headers":{"content-type":"application/zip"}});
+    let mut calls = 0;
+    let NodeResult::Output(rows) = execute_window(
+        "gitlab.download",
+        ctx,
+        |name, _| Ok(cfg[name].to_string()),
+        |_| panic!("REST call"),
+        |req| {
+            calls += 1;
+            assert_eq!(req.max_response_bytes, 64 * 1024 * 1024);
+            Ok(binary.to_string())
+        },
+    )
+    .unwrap() else {
+        panic!()
+    };
+    assert_eq!(calls, 1);
+    let [Outcome::Item(item)] = rows.as_slice() else {
+        panic!()
+    };
+    assert_eq!(item.item, binary.to_string());
+    assert_eq!(item.origin.as_ref().unwrap().index, 0);
+}
+
+#[test]
+fn data_item_ceiling_spans_windows_and_resets() {
+    let cfg = json!({"operation":"projects"});
+    let mut replies: Vec<_> = (0..14).map(|_| reply("[]")).collect();
+    replies.push(reply(&format!("[{}0]", "0,".repeat(99_999))));
+    assert_eq!(
+        run(
+            "gitlab.project",
+            context(cfg.clone(), 0, 15, false),
+            replies
+        )
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .len(),
+        100_000
+    );
+    assert!(
+        matches!(run("gitlab.project",context(cfg.clone(),15,1,true),vec![reply("[1]")]),Err(NodeError::Execution(msg)) if msg.contains("100,000"))
+    );
+    assert_eq!(
+        run(
+            "gitlab.project",
+            context(cfg, 0, 1, false),
+            vec![reply("[1]")]
+        )
+        .unwrap(),
+        json!([[0,{"value":1}]])
+    );
+}
+
+#[test]
+fn data_byte_ceiling_counts_escaping_delimiters_and_window_separator() {
+    let cfg = json!({"operation":"jobTrace","project":"42","jobId":"1"});
+    let overhead = r#"[{"value":""},{"value":"\n"}]"#.len();
+    for extra in [0, 1] {
+        let mut replies: Vec<_> = (0..14).map(|_| reply("")).collect();
+        // Empty traces also emit a value; charge all 14 objects and commas.
+        let size = 16 * 1024 * 1024 - overhead - 14 * r#"{"value":""},"#.len() + extra;
+        let log = "\n".repeat(size / 2) + &"x".repeat(size % 2);
+        replies.push(reply(&log));
+        run("gitlab.cicd", context(cfg.clone(), 0, 15, false), replies).unwrap();
+        let result = run(
+            "gitlab.cicd",
+            context(cfg.clone(), 15, 1, true),
+            vec![reply("\n")],
+        );
+        if extra == 0 {
+            assert_eq!(result.unwrap(), json!([[15,{"value":"\n"}]]));
+        } else {
+            assert!(matches!(result,Err(NodeError::Execution(msg)) if msg.contains("16 MiB")));
+        }
+    }
 }

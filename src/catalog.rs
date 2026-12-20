@@ -354,7 +354,15 @@ impl Node {
                 fields.push(json!({"name":"expectedSha","label":"Expected commit SHA","type":"string","expression":true,"showIf":{"operation":["mergeMergeRequest","approveMergeRequest"]}}));
             }
             fields.push(json!({"name":"pages","label":"Maximum pages (1–10)","type":"string","default":"1","runtimeExpression":false,"showIf":{"operation":lists}}));
-            fields.push(json!({"name":"output","label":"Output","type":"select","default":"response","runtimeExpression":false,"options":[{"value":"response","label":"Full response"},{"value":"body","label":"Body (wrap arrays and scalars)"},{"value":"items","label":"Individual array items"}]}));
+            fields.push(json!({
+                "name":"output","label":"Output","type":"select","default":"data","runtimeExpression":false,
+                "options":[
+                    option("data", "Data (one item per record)"),
+                    option("response", "Full response"),
+                    option("body", "Body (wrap arrays and scalars)"),
+                    option("items", "Individual array items (legacy)")
+                ]
+            }));
         }
         crate::parameters::controls(self, &mut fields);
         schema["fields"] = Value::Array(fields);

@@ -1,6 +1,7 @@
 """Replay the native HTTP adapter and installed guest against isolated transport."""
 
 import argparse
+import base64
 import hashlib
 import json
 import sys
@@ -24,28 +25,44 @@ MERGES = dict(LIST, operation="pullRequests")
 BODY = [{"iid": 7, "title": "Issue"}]
 
 
-def downstream(api, call, node, credential):
-    flow = call("FlowService/CreateFlow", name="GitLab downstream")["flow"]
-    (start,) = flow["nodes"]
-    output = {
-        "keepOnlySet": True,
-        "assignments": [
+def downstream(call, node, credential, mode=None, *, flow=None, expected=None):
+    """Save, reopen and run the actual mapping used by the next node."""
+    if flow is None:
+        flow = call("FlowService/CreateFlow", name="GitLab downstream")["flow"]
+    start = next(n for n in flow["nodes"] if n["type"] == "trigger.start")
+    config = dict(LIST, credential=credential)
+    if mode is not None:
+        config["output"] = mode
+    assignments = [{"name": "issue", "value": "{{ $json.iid }}"}]
+    if expected is None:
+        expected = [{"issue": 7, "cursor": "3"}]
+        assignments = [
             {"name": "issue", "value": "{{ $json.body[0].iid }}"},
             {"name": "cursor", "value": "{{ $json.headers['x-next-page'] }}"},
-        ],
+        ]
+    output = {
+        "keepOnlySet": True,
+        "assignments": assignments,
     }
-    flow.update(
+    draft = dict(
+        flow,
         nodes=[
             start,
             {
                 "id": "read",
                 "type": node,
-                "configJson": json.dumps(dict(LIST, credential=credential)),
+                "configJson": json.dumps(config),
             },
             {"id": "out", "type": "core.set", "configJson": json.dumps(output)},
         ],
         edges=[{"from": start["id"], "to": "read"}, {"from": "read", "to": "out"}],
     )
+    saved = call(
+        "FlowService/SaveFlow", flow=draft, expectedDraftVersion=flow["draftVersion"]
+    )["flow"]
+    flow = call("FlowService/GetFlow", id=saved["id"])["flow"]
+    read = next(n for n in flow["nodes"] if n["id"] == "read")
+    assert read["type"] == node and json.loads(read["configJson"]) == config
     run = call(
         "RunService/StartRun",
         flowId=flow["id"],
@@ -56,9 +73,53 @@ def downstream(api, call, node, credential):
     result = call(
         "RunService/GetNodeData", runId=run, nodeId="out", side="DATA_SIDE_OUTPUT"
     )
-    assert json.loads(result["itemsJson"]) == [{"issue": 7, "cursor": "3"}], result.get(
-        "error"
+    assert result["status"] == ("succeeded" if expected else "skipped"), result
+    assert json.loads(result["itemsJson"]) == expected, result.get("error")
+    return flow
+
+
+def upgrade_and_restore(api, call, previous, activation, kind, credential, account):
+    old = api.install(call, previous)
+    assert old["version"].startswith("3.")
+    old_kind = next(k for k in old["kinds"] if ".gitlab.issues@" in k)
+    recipe = old["credentialRequests"][0]["id"]
+    call(
+        "PluginService/SetPluginActivation",
+        **dict(
+            activation,
+            version=old["version"],
+            installation=old["installation"],
+            operations=[],
+            approvedTypes=[recipe],
+        ),
     )
+    original = downstream(call, old_kind, account(call, kind=recipe), "response")
+    flow_id, version = original["id"], original["draftVersion"]
+
+    def publish(draft, previous):
+        return call(
+            "VersionService/PublishFlow",
+            flowId=flow_id,
+            expectedDraftVersion=draft,
+            expectedPublishedVersion=previous,
+        )["flow"]
+
+    published = publish(version, original.get("publishedVersion", "0"))
+    retained = downstream(call, kind, credential, "response", flow=published)
+    changed = downstream(
+        call, kind, credential, "data", flow=retained, expected=[{"issue": 7}]
+    )
+    assert changed["publishedVersion"] == version
+    publish(changed["draftVersion"], version)
+    restored = call(
+        "VersionService/RestoreVersion",
+        flowId=flow_id,
+        version=version,
+        expectedDraftVersion=changed["draftVersion"],
+    )["flow"]
+    assert restored["nodes"] == original["nodes"]
+    publish(restored["draftVersion"], changed["draftVersion"])
+    print("v3 → v4 saved response → data → v3 rollback passed", flush=True)
 
 
 def check(api, args):
@@ -86,12 +147,33 @@ def check(api, args):
             )
         if mode == "empty":
             return 204, b""
+        if mode == "no_rows":
+            return 200, []
+        if mode == "mixed":
+            return 200, [BODY[0], 2, None, [3], 2]
+        if mode == "two":
+            return 200, BODY + [{"iid": 8}]
+        if mode == "windows":
+            if len(calls) == 1:
+                return 200, []
+            if len(calls) == 16:
+                return 200, [{"iid": 16}, {"iid": 17}]
+            return 200, [{"iid": len(calls)}]
+        if mode == "trace":
+            return 200, b"job log\n"
+        if mode == "item_limit":
+            # Each window alone fits. The last response exceeds the total by one.
+            if len(calls) == 16:
+                return 200, b"[" + b"0," * 99_999 + b"0]"
+            return 200, BODY if len(calls) == 1 else []
+        if mode == "byte_limit":
+            return 200, b"x" * (1024 * 1024)
         if mode == "echo":
             return 200, {"token": TOKEN}, {"X-Echo": TOKEN}
         if mode == "pages":
             if "page=2" in path:
                 return 200, [{"iid": 8}]
-            return 200, BODY, {"X-Next-Page": "2"}
+            return 200, BODY, {"X-Next-Page": "2", "RateLimit-Remaining": "9"}
         if mode == "extended":
             return 200, {"id": 42}
         if method == "POST":
@@ -127,10 +209,21 @@ def check(api, args):
         )
         kinds = {
             name: next(k for k in plugin["kinds"] if f".gitlab.{name}@" in k)
-            for name in ("issues", "merge_requests", "project", "repository", "api", "cicd", "download")
+            for name in (
+                "issues",
+                "merge_requests",
+                "project",
+                "repository",
+                "api",
+                "cicd",
+                "download",
+            )
         }
         kind = kinds["issues"]
-        request, = plugin["credentialRequests"]
+        data = json.loads(args.bundle.read_bytes())
+        digest = hashlib.sha256(base64.b64decode(data["component"])).hexdigest()
+        assert all(k.endswith(f"@{plugin['version']}:{digest}") for k in kinds.values())
+        (request,) = plugin["credentialRequests"]
         recipe = request["id"]
         activation = {
             "package": "gitlab",
@@ -150,7 +243,9 @@ def check(api, args):
         }
         call("PluginService/SetPluginActivation", **activation)
         palette = call("FlowService/ListNodeTypes")["types"]
-        assert {n["type"] for n in palette if n.get("category") == "GitLab"} == set(kinds.values())
+        assert {n["type"] for n in palette if n.get("category") == "GitLab"} == set(
+            kinds.values()
+        )
         smoke = {
             "format": 1,
             "variables": {},
@@ -158,9 +253,7 @@ def check(api, args):
                 {
                     "key": "71f57285-8e61-4d7f-9f31-05d6159a895a",
                     "name": "GitLab · list issues",
-                    "credentials": [
-                        {"type": recipe, "name": "GitLab smoke account"}
-                    ],
+                    "credentials": [{"type": recipe, "name": "GitLab smoke account"}],
                     "settings": {"tags": ["node-smoke-test"]},
                     "definition": {
                         "edges": [{"from": "start", "to": "read"}],
@@ -177,6 +270,7 @@ def check(api, args):
                                 "position": {"x": 270, "y": 0},
                                 "config": {
                                     "operation": "issues",
+                                    "output": "data",
                                     "credential": "rustmation:credential:0",
                                     "project": "{{ $json.project }}",
                                     "query": [{"name": "per_page", "value": "1"}],
@@ -225,12 +319,14 @@ def check(api, args):
             selected = {"bearer": bearer, "instance": nested}.get(mode, native)
             for node, account_id in [
                 (NATIVE, selected),
-                (kinds["merge_requests"] if mode == "merge" else kind,
-                 connection if mode == "instance" else credential),
+                (
+                    kinds["merge_requests"] if mode == "merge" else kind,
+                    connection if mode == "instance" else credential,
+                ),
             ]:
                 plugin_call = node != NATIVE
                 calls.clear()
-                settings = config
+                settings = dict(config, output="response") if plugin_call else config
                 if mode == "instance" and not plugin_call:
                     settings = dict(config, baseUrl=ORIGIN + "/team/")
                 result = api.run(
@@ -274,7 +370,8 @@ def check(api, args):
         for selected, prefix in [(connection, "/team"), (credential, "")]:
             calls.clear()
             result = api.run(
-                call, kind,
+                call,
+                kind,
                 dict(LIST, project="42", baseUrl=ORIGIN + "/old", credential=selected),
                 [ITEM],
             )
@@ -284,7 +381,70 @@ def check(api, args):
             )
         for node, selected in [(NATIVE, native), (kind, credential)]:
             plugin_call = node == kind
-            downstream(api, call, node, selected)
+            downstream(call, node, selected, "response" if plugin_call else None)
+        for mode, output, expected in [
+            ("two", None, [{"issue": 7}, {"issue": 8}]),
+            ("two", "data", [{"issue": 7}, {"issue": 8}]),
+            ("no_rows", "data", []),
+        ]:
+            calls.clear()
+            downstream(call, kind, credential, output, expected=expected)
+            assert len(calls) == 1
+        print(
+            "Reopened drafts: response, omitted, data ($json.iid), empty list",
+            flush=True,
+        )
+        for mode, expected in [
+            (
+                "mixed",
+                [BODY[0], {"value": 2}, {"value": None}, {"value": [3]}, {"value": 2}],
+            ),
+            ("empty", [{}]),
+            ("windows", [{"iid": i} for i in range(2, 18)]),
+            ("echo", None),
+            ("rate", None),
+            ("invalid", None),
+        ]:
+            calls.clear()
+            count = 16 if mode == "windows" else 1
+            result = api.run(
+                call, kind, dict(LIST, credential=credential), [ITEM] * count
+            )
+            assert len(calls) == count and TOKEN not in json.dumps(result)
+            if mode in ("rate", "invalid"):
+                assert result["status"] == "failed"
+            else:
+                assert result["status"] == "succeeded", result.get("error")
+                rows = json.loads(result["itemsJson"])
+                if mode == "echo":
+                    assert set(rows[0]) == {"token"}
+                else:
+                    assert rows == expected, rows
+        trace = {
+            "operation": "jobTrace",
+            "project": "42",
+            "jobId": "1",
+            "credential": credential,
+        }
+        mode = "trace"
+        calls.clear()
+        result = api.run(call, kinds["cicd"], trace, [ITEM])
+        assert len(calls) == 1 and json.loads(result["itemsJson"]) == [
+            {"value": "job log\n"}
+        ]
+        for mode, node, config, limit in [
+            ("item_limit", kind, dict(LIST, credential=credential), "100,000 items"),
+            ("byte_limit", kinds["cicd"], trace, "16 MiB"),
+        ]:
+            calls.clear()
+            result = api.run(call, node, config, [ITEM] * 16)
+            assert len(calls) == 16 and result["status"] == "failed", (
+                mode,
+                len(calls),
+                result.get("error"),
+            )
+            assert limit in result["error"], result["error"]
+            print("Cross-window limit:", limit, flush=True)
         mode = "extended"
         for name, config, method, path, payload in [
             (
@@ -307,8 +467,20 @@ def check(api, args):
                 {"body": ITEM["data"]["title"]},
             ),
             ("project", {"operation": "projects"}, "GET", "projects", None),
-            ("project", {"operation": "getProject", "project": "42"}, "GET", "projects/42", None),
-            ("project", {"operation": "groupMembers", "group": "7"}, "GET", "groups/7/members", None),
+            (
+                "project",
+                {"operation": "getProject", "project": "42"},
+                "GET",
+                "projects/42",
+                None,
+            ),
+            (
+                "project",
+                {"operation": "groupMembers", "group": "7"},
+                "GET",
+                "groups/7/members",
+                None,
+            ),
             ("project", {"operation": "currentUser"}, "GET", "user", None),
             (
                 "repository",
@@ -360,19 +532,35 @@ def check(api, args):
             if payload is not None:
                 assert json.loads(calls[0][3]) == payload, calls
             if name == "download":
-                assert json.loads(result["itemsJson"])[0]["binary"]["id"]
+                (download,) = json.loads(result["itemsJson"])
+                assert download["binary"]["id"] and download["status"] == 200
+                assert download["headers"]["content-type"] == "application/json"
+            else:
+                assert json.loads(result["itemsJson"]) == [{"id": 42}]
         mode = "pages"
-        calls.clear()
-        result = api.run(
-            call,
-            kind,
-            {"project": "42", "pages": "2", "output": "items", "credential": credential},
-            [ITEM],
-        )
-        assert result["status"] == "succeeded", result.get("error")
-        assert len(calls) == 2 and json.loads(result["itemsJson"]) == BODY + [
-            {"iid": 8}
-        ]
+        combined = BODY + [{"iid": 8}]
+        for output in ["data", "items", "body", "response"]:
+            calls.clear()
+            result = api.run(
+                call,
+                kind,
+                {
+                    "project": "42",
+                    "pages": "3",
+                    "output": output,
+                    "credential": credential,
+                },
+                [ITEM],
+            )
+            assert result["status"] == "succeeded", result.get("error")
+            assert len(calls) == 2
+            rows = json.loads(result["itemsJson"])
+            if output == "response":
+                (row,) = rows
+                assert row["headers"]["x-next-page"] == "2" and row["pagesFetched"] == 2
+                assert row["rateLimit"] == {"remaining": 9} and row["body"] == combined
+            else:
+                assert rows == ([{"body": combined}] if output == "body" else combined)
         mode = "list"
         calls.clear()
         for change in [
@@ -452,13 +640,25 @@ def check(api, args):
                 (CREATE, bearer, credential),
                 (dict(MERGES, baseUrl=ORIGIN + "/team"), nested, connection),
             ]:
-                target = kinds["merge_requests"] if config.get("operation") == "pullRequests" else kind
+                target = (
+                    kinds["merge_requests"]
+                    if config.get("operation") == "pullRequests"
+                    else kind
+                )
                 api.migration(
-                    call, [(NATIVE, selected), (target, replacement)], config, activation
+                    call,
+                    [(NATIVE, selected), (target, replacement)],
+                    config,
+                    activation,
                 )
             assert not calls
             assert before == snapshot()
-        data = json.loads(args.bundle.read_bytes())
+        if args.previous:
+            upgrade_and_restore(
+                api, call, args.previous, activation, kind, credential, account
+            )
+            assert len(calls) == 3 and all(c[0] == "GET" for c in calls)
+            calls.clear()
         manifest = data["manifest"]
         major, minor, patch = manifest["version"].split(".")
         manifest["version"] = f"{major}.{minor}.{int(patch) + 1}"
@@ -511,6 +711,9 @@ if __name__ == "__main__":
         "--bundle", type=Path, default=Path("target/gitlab.wormation-plugin")
     )
     parser.add_argument("--export-smoke", type=Path)
+    parser.add_argument(
+        "--previous", type=Path, help="Also test upgrade and rollback with a v3 bundle"
+    )
     parser.add_argument("--migration", action="store_true")
     parser.add_argument("--marketplace", action="store_true")
     args = parser.parse_args()

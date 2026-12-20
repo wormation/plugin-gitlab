@@ -1,6 +1,7 @@
-use crate::{Endpoint, LIMIT, Url, Value, host, json};
+use crate::{Endpoint, LIMIT, NodeError, Url, Value, host, json};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::collections::BTreeMap;
+use std::io::{self, Write};
 
 pub fn envelope(reply: host::HttpResponse, id: &str) -> Result<Value, String> {
     let status = reply.status;
@@ -71,8 +72,9 @@ pub fn fetch(
     endpoint: &Endpoint,
     mut req: host::HttpRequest,
     mut send: impl FnMut(&host::HttpRequest) -> Result<host::HttpResponse, String>,
-) -> Result<Vec<String>, String> {
+) -> Result<Value, String> {
     let mut collected = Vec::new();
+    let mut first = None;
     let mut total = 0;
     for page in 1..=endpoint.pages {
         let reply = send(&req)?;
@@ -107,30 +109,94 @@ pub fn fetch(
                     .extend_pairs(params)
                     .append_pair("page", &next.to_string());
                 req.url = url.into();
+                if page == 1 {
+                    first = Some(item);
+                }
                 continue;
             }
+            // Only the current page controls continuation. Preserve page one's
+            // status, headers and rate limits for the combined response.
+            item = first.unwrap_or(item);
             item["body"] = Value::Array(collected);
             item["pagesFetched"] = json!(page);
         }
-        return match endpoint.output {
-            "body" if item["body"].is_object() => Ok(vec![item["body"].to_string()]),
-            "body" => Ok(vec![json!({"body":item["body"].take()}).to_string()]),
-            "items" => match item["body"].take() {
-                Value::Array(rows) => Ok(rows
-                    .into_iter()
-                    .map(|row| {
-                        if row.is_object() {
-                            row.to_string()
-                        } else {
-                            json!({"body":row}).to_string()
-                        }
-                    })
-                    .collect()),
-                row if row.is_object() => Ok(vec![row.to_string()]),
-                row => Ok(vec![json!({"body":row}).to_string()]),
-            },
-            _ => Ok(vec![item.to_string()]),
-        };
+        return Ok(item);
     }
     Err("Invalid page count".into())
+}
+
+const MAX_ITEMS: usize = 100_000;
+const MAX_BYTES: usize = 16 * 1024 * 1024;
+const BYTE_ERROR: &str = "GitLab data output exceeds 16 MiB";
+
+#[derive(Clone, Copy, Default)]
+pub struct Budget {
+    items: usize,
+    bytes: usize,
+}
+
+impl Budget {
+    pub fn output(&mut self, mode: &str, mut reply: Value) -> Result<Vec<String>, NodeError> {
+        if mode == "response" {
+            return Ok(vec![reply.to_string()]);
+        }
+        let body = reply["body"].take();
+        let rows = match body {
+            Value::Array(rows) if mode != "body" => rows,
+            Value::Null if mode == "data" => vec![json!({})],
+            other => vec![other],
+        };
+        // Keep the pre-v4 modes on their existing host limits.
+        if mode == "data" && rows.len() > MAX_ITEMS - self.items {
+            return Err(NodeError::Execution(
+                "GitLab data output exceeds 100,000 items".into(),
+            ));
+        }
+        rows.into_iter()
+            .map(|row| {
+                if mode != "data" {
+                    return Ok(if row.is_object() {
+                        row.to_string()
+                    } else {
+                        format!(r#"{{"body":{row}}}"#)
+                    });
+                }
+                let row = if row.is_object() {
+                    row
+                } else {
+                    Value::Object([("value".into(), row)].into_iter().collect())
+                };
+                // Account for [] and inter-item commas, even between windows.
+                let separator = usize::from(self.items != 0);
+                let mut writer = RowWriter {
+                    bytes: Vec::new(),
+                    limit: (MAX_BYTES - 2 - self.bytes).saturating_sub(separator),
+                };
+                serde_json::to_writer(&mut writer, &row)
+                    .map_err(|_| NodeError::Execution(BYTE_ERROR.into()))?;
+                self.items += 1;
+                self.bytes += separator + writer.bytes.len();
+                Ok(String::from_utf8(writer.bytes).expect("JSON is UTF-8"))
+            })
+            .collect()
+    }
+}
+
+// Bound escaped text during serialization, before allocating oversized output.
+struct RowWriter {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl Write for RowWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > self.limit - self.bytes.len() {
+            return Err(io::Error::other(BYTE_ERROR));
+        }
+        self.bytes.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }

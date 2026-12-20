@@ -1,6 +1,6 @@
 # GitLab for Wormation
 
-Version 3.0.1 provides seven nodes in the **GitLab** palette group:
+Version 4.0.0 provides seven nodes in the **GitLab** palette group:
 
 | Node | Kind | Use it for |
 | --- | --- | --- |
@@ -39,6 +39,30 @@ Verify the release SHA-256 and signature according to your installation policy.
 
 ## Operations and migration
 
+### Upgrading from v3
+
+**Breaking change:** The six REST nodes default to **Data (one item per
+record)**. GitLab Binary Download still returns a `binary` reference with
+`status` and `headers`.
+
+1. Install, approve and enable v4 separately. Keep the old package, credentials
+   and grants available for pinned workflows, queued runs and rollback.
+2. Upgrade a draft and select the GitLab connection. If `output` was omitted,
+   v4 uses `data`. A saved `response`, `body` or `items` selection stays in
+   effect. To switch it, choose **Output → Data (one item per record)** or set
+   `"output":"data"`. Choose **Full response** (`response`) to keep the v3
+   envelope when upgrading a draft with no explicit selection.
+3. Change `{{ $json.body.id }}` to `{{ $json.id }}` for a single record.
+   For a list, `{{ $json.iid }}` now reads **each** issue, where
+   `{{ $json.body[0].iid }}` read only the first. Two issues can trigger two
+   downstream writes; `[]` skips the next node. Keep the full response or
+   filter the rows first if a write should happen only once.
+4. Save and reopen the draft. Check the selection, expressions and counts with
+   read-only calls before approving publication. To roll back, restore and
+   republish the previous pinned revision without replaying writes.
+
+### Older versions
+
 When upgrading from v2, move issue and merge request operations from **GitLab**
 to **GitLab Issues** and **GitLab Merge Requests** respectively. Move project,
 group and user operations from **GitLab API** to **GitLab Projects & Groups**.
@@ -46,9 +70,7 @@ Select the operation explicitly when replacing a node that used a v2 default.
 The project field appears only for operations on an existing project.
 
 `issues` and `pullRequests` (merge requests) default to one page per
-input. Supply ordered query pairs such as `page` and `per_page`. Read
-`{{ $json.body[0].iid }}` and use `{{ $json.headers['x-next-page'] }}` for
-the next page when present. Outputs contain `status`, `headers` and `body`.
+input. Supply ordered query pairs such as `page` and `per_page`.
 
 `createIssue` posts one JSON payload per item, e.g. `{"title":"Fix the build"}`
 or `{{ $json.data }}`. The default payload is `{}`. Nonempty structured
@@ -68,10 +90,10 @@ query parameters. The `guest-v3` feature selects the execution protocol.
 | Task | Configuration |
 | --- | --- |
 | Comment on a merge request | `{"operation":"createMergeRequestNote","project":"team/app","mergeRequestIid":"{{ $json.iid }}","comment":"Reviewed by CI"}` |
-| Review code | `{"operation":"mergeRequestDiffs","project":"team/app","mergeRequestIid":"7","output":"items"}` |
+| Review code | `{"operation":"mergeRequestDiffs","project":"team/app","mergeRequestIid":"7","output":"data"}` |
 | Read a repository file | `{"operation":"getFile","project":"42","filePath":"config/app.json","query":[{"name":"ref","value":"main"}]}` |
 | Start a pipeline | `{"operation":"createPipeline","project":"42","ref":"main","variables":"[{\"key\":\"STAGE\",\"value\":\"demo\"}]"}` |
-| List projects in a group | `{"operation":"groupProjects","group":"org/team","pages":"5","output":"items"}` |
+| List projects in a group | `{"operation":"groupProjects","group":"org/team","pages":"5"}` |
 | Custom API call | `{"operation":"request","method":"GET","path":"/projects/42/statistics"}` |
 | Download job artifacts | `{"operation":"downloadArtifacts","project":"42","jobId":"123"}` |
 
@@ -86,17 +108,28 @@ required parameters, permissions, version and subscription restrictions.
 
 ### Responses and limits
 
-- List operations accept `pages` from `"1"` to `"10"`. The node follows
-  numeric `x-next-page` values only. Use `per_page` in `query` to change
-  page size. Multiple pages combine into one array with `pagesFetched` and
-  the last page's headers. Keyset links require manual pagination.
-- `output` defaults to `response`. `body` emits an object directly and
-  wraps arrays and scalar values in `{"body": ...}`. `items` emits a row
-  for each array element, preserving its source input. Empty lists emit
-  no rows in this mode.
-- Full responses include `rateLimit` when GitLab provides numeric headers.
-  `getFile` adds `text` for Base64-encoded UTF-8 files. `jobTrace` returns
-  text in `body`. Treat logs, files and variables as sensitive workflow data.
+- `data` passes objects through unchanged, including fields named `body`,
+  `status` and `headers`. It splits a top-level list once in input, page and
+  record order, preserving duplicates and input origins. Scalars and
+  non-object list elements use `value`: `[2,null,[3]]` yields `{"value":2}`,
+  `{"value":null}` and `{"value":[3]}`. A top-level JSON `null` or empty JSON
+  response yields `{}`. `jobTrace` returns `{"value":"..."}` even for empty
+  text. Data output is limited to 100,000 items and 16 MiB of serialized JSON
+  across all inputs and batch windows. Exceeding either limit fails the node.
+- `response` returns one `{status, headers, body}` per successful input,
+  even for `[]`. It includes `rateLimit` for numeric rate headers, decoded
+  `text` for Base64 UTF-8 files from `getFile`, and trace text in `body` for
+  `jobTrace`. Treat logs, files and variables as sensitive workflow data.
+- List operations accept `pages` from `"1"` to `"10"`. Use `per_page` in
+  `query` to change page size. Each page's numeric `x-next-page` controls
+  continuation. With `pages` above one, `response` combines the lists and
+  reports `pagesFetched` with the **first** page's status, headers and rate
+  limits (v3 used the last page). For manual paging, request one page and
+  read `{{ $json.headers['x-next-page'] }}`. Keyset links require manual paging.
+- `body` emits objects directly and wraps arrays, scalars and null in
+  `{"body": ...}`. `items` splits top-level lists, emits objects directly
+  and wraps other values in `{"body": ...}`. Empty lists emit no rows in
+  `items` or `data`.
 - REST calls have a 10 MiB limit per input across pages, 1,024 inputs and
   up to 1,024 HTTP requests per execution, subject to host time and output
   limits. GitLab Binary Download accepts up to 16 inputs and requests up to 64 MiB
@@ -126,8 +159,11 @@ python3 -B parity.py --wormation ../../wormation
 ```
 
 The fixture uses disposable PostgreSQL and loopback transport for native
-and installed calls. Use `--bundle PATH --export-smoke smoke.json` for a CI
-candidate. Add `--migration` with the matching core replacement catalog;
+and installed calls. It checks legacy full responses against native requests,
+reopens saved drafts and verifies direct `{{ $json.iid }}` mappings and counts.
+Use `--bundle PATH --export-smoke smoke.json` for a CI candidate. Add
+`--previous PATH` with a v3 bundle to exercise upgrade and rollback with
+read-only calls. Use `--migration` only with a matching core replacement catalog;
 `--marketplace` fetches a published release from GitHub.
 
 Releases use the [Wormation release action](https://github.com/wormation/plugin-release-action) on version tags matching the package manifest.
