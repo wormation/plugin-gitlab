@@ -1,8 +1,8 @@
 id = "gitlab"
-version = "4.0.0"
-kinds = ["gitlab.issues", "gitlab.merge_requests", "gitlab.project", "gitlab.repository", "gitlab.cicd", "gitlab.api", "gitlab.download"]
+version = "5.0.0"
+kinds = ["gitlab.api", "gitlab.download"]
 tenant_hosts = true
-icon = "git-merge"
+icon = "brand:gitlab"
 protocol = "0.3.0"
 
 [[credential_types]]
@@ -16,32 +16,12 @@ test_path = "/api/v4/user"
 
 [[credential_bindings]]
 type = "connection"
-kinds = ["gitlab.issues", "gitlab.merge_requests", "gitlab.project", "gitlab.repository", "gitlab.cicd", "gitlab.api", "gitlab.download"]
+kinds = ["gitlab.api", "gitlab.download"]
 required = true
-
-[execution."gitlab.issues"]
-automatic_retry = false
-requires = ["expressions", "batch", "http", "http-body-10m", "paged-reads"]
-
-[execution."gitlab.merge_requests"]
-automatic_retry = false
-requires = ["expressions", "batch", "http", "http-body-10m", "paged-reads"]
-
-[execution."gitlab.project"]
-automatic_retry = false
-requires = ["expressions", "batch", "http", "http-body-10m", "paged-reads"]
-
-[execution."gitlab.repository"]
-automatic_retry = false
-requires = ["expressions", "batch", "http", "http-body-10m", "paged-reads"]
-
-[execution."gitlab.cicd"]
-automatic_retry = false
-requires = ["expressions", "batch", "http", "http-body-10m", "paged-reads"]
 
 [execution."gitlab.api"]
 automatic_retry = false
-requires = ["expressions", "batch", "http", "http-body-10m", "paged-reads"]
+requires = ["expressions", "batch", "http", "http-body-10m", "paged-reads", "dependent-choices"]
 
 [execution."gitlab.download"]
 automatic_retry = false

@@ -1,10 +1,16 @@
 use crate::{Capability, Descriptor, Value, json};
-use wormation_plugin_sdk::forms::{self, Field, option};
+use wormation_plugin_sdk::forms::{self, Field, dependent_option, option};
 
 pub struct Node {
     pub kind: &'static str,
     name: &'static str,
     description: &'static str,
+    pub resources: &'static [Resource],
+}
+
+pub struct Resource {
+    pub id: &'static str,
+    label: &'static str,
     pub routes: &'static [Route],
 }
 
@@ -55,9 +61,23 @@ macro_rules! routes {
 
 pub const NODES: &[Node] = &[
     Node {
-        kind: "gitlab.issues",
-        name: "GitLab Issues",
-        description: "Manage issues, comments, links and time tracking.",
+        kind: "gitlab.api",
+        name: "GitLab",
+        description: "Manage issues, merge requests, projects, repositories and CI/CD or call the GitLab REST API.",
+        resources: REST,
+    },
+    Node {
+        kind: "gitlab.download",
+        name: "GitLab Binary Download",
+        description: "Download raw files, repository archives or CI artifacts to worker storage.",
+        resources: DOWNLOAD,
+    },
+];
+
+const REST: &[Resource] = &[
+    Resource {
+        id: "issues",
+        label: "Issues",
         routes: routes! {
             LIST issues "List issues" "issues";
             GET getIssue "Get issue" "issues/:issueIid";
@@ -80,10 +100,9 @@ pub const NODES: &[Node] = &[
             POST setTimeEstimate "Set time estimate" "issues/:issueIid/time_estimate";
         },
     },
-    Node {
-        kind: "gitlab.merge_requests",
-        name: "GitLab Merge Requests",
-        description: "Review changes, manage discussions, approve and merge requests.",
+    Resource {
+        id: "merge_requests",
+        label: "Merge Requests",
         routes: routes! {
             LIST pullRequests "List merge requests" "merge_requests";
             GET getMergeRequest "Get merge request" "merge_requests/:mergeRequestIid";
@@ -109,10 +128,9 @@ pub const NODES: &[Node] = &[
             PUT resolveMergeRequestDiscussion "Resolve discussion" "merge_requests/:mergeRequestIid/discussions/:discussion";
         },
     },
-    Node {
-        kind: "gitlab.project",
-        name: "GitLab Projects & Groups",
-        description: "Manage projects, groups, members, labels, milestones and boards. Look up users.",
+    Resource {
+        id: "project",
+        label: "Projects & Groups",
         routes: routes! {
             LIST projects "Projects · List or search" "/projects";
             GET getProject "Projects · Get" "";
@@ -149,10 +167,9 @@ pub const NODES: &[Node] = &[
             LIST boardLists "Boards · Lists" "boards/:boardId/lists";
         },
     },
-    Node {
-        kind: "gitlab.repository",
-        name: "GitLab Repository",
-        description: "Read and change files, branches, commits, tags and releases.",
+    Resource {
+        id: "repository",
+        label: "Repository",
         routes: routes! {
             LIST tree "Repository · Tree" "repository/tree";
             GET compare "Repository · Compare (query: from, to)" "repository/compare";
@@ -191,10 +208,9 @@ pub const NODES: &[Node] = &[
             DELETE deleteReleaseLink "Releases · Delete link" "releases/:tag/assets/links/:linkId";
         },
     },
-    Node {
-        kind: "gitlab.cicd",
-        name: "GitLab CI/CD",
-        description: "Run pipelines, inspect jobs and manage deployments and schedules.",
+    Resource {
+        id: "cicd",
+        label: "CI/CD",
         routes: routes! {
             LIST pipelines "Pipelines · List" "pipelines";
             GET getPipeline "Pipelines · Get" "pipelines/:pipelineId";
@@ -227,27 +243,26 @@ pub const NODES: &[Node] = &[
             DELETE deleteSchedule "Schedules · Delete" "pipeline_schedules/:scheduleId";
         },
     },
-    Node {
-        kind: "gitlab.api",
-        name: "GitLab Custom Request",
-        description: "Call a GitLab REST endpoint or search across GitLab.",
+    Resource {
+        id: "api",
+        label: "Custom Request & Search",
         routes: routes! {
             CUSTOM request "Custom REST request" "/:path";
             LIST search "Global search (query: scope, search)" "/search";
         },
     },
-    Node {
-        kind: "gitlab.download",
-        name: "GitLab Binary Download",
-        description: "Download raw files, repository archives or CI artifacts to worker storage.",
-        routes: routes! {
-            GET rawFile "Raw file (query: ref)" "repository/files/:filePath/raw";
-            GET archive "Repository archive" "repository/archive.zip";
-            GET downloadArtifacts "Job artifacts" "jobs/:jobId/artifacts";
-            GET downloadArtifact "Individual artifact" "jobs/:jobId/artifacts/:artifactPath";
-        },
-    },
 ];
+
+const DOWNLOAD: &[Resource] = &[Resource {
+    id: "download",
+    label: "Binary Download",
+    routes: routes! {
+        GET rawFile "Raw file (query: ref)" "repository/files/:filePath/raw";
+        GET archive "Repository archive" "repository/archive.zip";
+        GET downloadArtifacts "Job artifacts" "jobs/:jobId/artifacts";
+        GET downloadArtifact "Individual artifact" "jobs/:jobId/artifacts/:artifactPath";
+    },
+}];
 
 const INPUTS: &[(&str, &str)] = &[
     ("issueIid", "Issue IID"),
@@ -278,36 +293,71 @@ impl Node {
         self.kind == "gitlab.download"
     }
 
+    pub fn routes(&self) -> impl Iterator<Item = &'static Route> {
+        self.resources.iter().flat_map(|resource| resource.routes)
+    }
+
     pub fn descriptor(&self) -> Descriptor {
-        let options: Vec<_> = self.routes.iter().map(|r| option(r.id, r.label)).collect();
-        let mut fields = vec![
-            Field::operation(options)
-                .default_value(self.routes[0].id)
+        let mut fields = Vec::new();
+        let default = &self.resources[0];
+        let operation = if self.download() {
+            Field::operation(self.routes().map(|r| option(r.id, r.label)).collect())
+        } else {
+            let resources = self
+                .resources
+                .iter()
+                .map(|r| option(r.id, r.label))
+                .collect();
+            fields.push(
+                Field::resource(resources)
+                    .required(true)
+                    .searchable()
+                    .default_value(default.id)
+                    .render(),
+            );
+            let options = self
+                .resources
+                .iter()
+                .flat_map(|resource| {
+                    resource.routes.iter().map(move |route| {
+                        dependent_option(route.id, route.label, &[resource.id], &[])
+                    })
+                })
+                .collect();
+            Field::operation(options).depends_on("resource")
+        };
+        fields.push(
+            operation
+                .required(true)
+                .searchable()
+                .default_value(default.routes[0].id)
                 .render(),
-        ];
-        if self.kind == "gitlab.api" {
-            let methods: Vec<_> = ["GET", "POST", "PUT", "PATCH", "DELETE"]
-                .map(|v| json!({"value":v,"label":v}))
-                .into();
-            fields.push(json!({"name":"method","label":"Method","type":"select","options":methods,"default":"GET","runtimeExpression":false,"showIf":{"operation":["request"]}}));
+        );
+        if !self.download() {
+            let methods = ["GET", "POST", "PUT", "PATCH", "DELETE"].map(|v| option(v, v));
+            fields.push(
+                Field::select("method", "Method", methods.into())
+                    .default_value("GET")
+                    .runtime_expression(false)
+                    .when("operation", &["request"])
+                    .render(),
+            );
         }
         let project_ops: Vec<_> = self
-            .routes
-            .iter()
+            .routes()
             .filter(|r| r.needs_project())
             .map(|r| r.id)
             .collect();
         if !project_ops.is_empty() {
             let mut field = json!({"name":"project","label":"Project ID or group/project path","type":"string","expression":true,"required":true});
-            if project_ops.len() != self.routes.len() {
+            if project_ops.len() != self.routes().count() {
                 field["showIf"] = json!({"operation":project_ops});
             }
             fields.push(field);
         }
         for &(name, label) in INPUTS {
             let ids: Vec<_> = self
-                .routes
-                .iter()
+                .routes()
                 .filter(|r| r.fields().any(|f| f == name))
                 .map(|r| r.id)
                 .collect();
@@ -325,34 +375,44 @@ impl Node {
             requires.push(Capability::Batch);
             schema["httpBodyMiB"] = json!(10);
             schema["pagedReads"] = json!(true);
-            let writes: Vec<_> = self
-                .routes
-                .iter()
+            let payloads: Vec<_> = self
+                .routes()
                 .filter(|r| r.payload())
                 .map(|r| r.id)
                 .collect();
-            let lists: Vec<_> = self
-                .routes
-                .iter()
-                .filter(|r| r.list)
+            let lists: Vec<_> = self.routes().filter(|r| r.list).map(|r| r.id).collect();
+            fields.push(json!({"name":"body","label":"JSON payload (ignored for GET)","type":"code","expression":true,"default":"{}","showIf":{"operation":payloads}}));
+            for (name, label) in [
+                ("title", "Title"),
+                ("description", "Description"),
+                ("labels", "Labels (comma-separated)"),
+                ("due_date", "Due date (YYYY-MM-DD)"),
+                ("assignee_ids", "Assignee IDs (comma-separated)"),
+                ("milestone_id", "Milestone ID"),
+            ] {
+                fields.push(json!({"name":name,"label":label,"type":"string","expression":true,"showIf":{"operation":["createIssue","updateIssue"]}}));
+            }
+            fields.push(json!({"name":"expectedSha","label":"Expected commit SHA","type":"string","expression":true,"showIf":{"operation":["mergeMergeRequest","approveMergeRequest"]}}));
+            crate::parameters::controls(&mut fields);
+            let writes: Vec<_> = self
+                .routes()
+                .filter(|r| !matches!(r.method, "GET" | "CUSTOM"))
                 .map(|r| r.id)
                 .collect();
-            fields.push(json!({"name":"body","label":"JSON payload (ignored for GET)","type":"code","expression":true,"default":"{}","showIf":{"operation":writes}}));
-            if self.kind == "gitlab.issues" {
-                for (name, label) in [
-                    ("title", "Title"),
-                    ("description", "Description"),
-                    ("labels", "Labels (comma-separated)"),
-                    ("due_date", "Due date (YYYY-MM-DD)"),
-                    ("assignee_ids", "Assignee IDs (comma-separated)"),
-                    ("milestone_id", "Milestone ID"),
-                ] {
-                    fields.push(json!({"name":name,"label":label,"type":"string","expression":true,"showIf":{"operation":["createIssue","updateIssue"]}}));
-                }
-            }
-            if self.kind == "gitlab.merge_requests" {
-                fields.push(json!({"name":"expectedSha","label":"Expected commit SHA","type":"string","expression":true,"showIf":{"operation":["mergeMergeRequest","approveMergeRequest"]}}));
-            }
+            fields.push(json!({"name":"confirm","label":"Confirm this GitLab write","type":"boolean","default":false,"runtimeExpression":false,"confirmationFor":"operation","showIf":{"operation":writes}}));
+            let methods = ["POST", "PUT", "PATCH", "DELETE"];
+            let mut confirm = Field::select(
+                "confirmMethod",
+                "Confirm custom request method",
+                methods.map(|v| option(v, v)).into(),
+            )
+            .runtime_expression(false)
+            .required(true)
+            .when("operation", &["request"])
+            .when("method", &methods)
+            .render();
+            confirm["confirmationFor"] = json!("operation");
+            fields.push(confirm);
             fields.push(json!({"name":"pages","label":"Maximum pages (1–10)","type":"string","default":"1","runtimeExpression":false,"showIf":{"operation":lists}}));
             fields.push(json!({
                 "name":"output","label":"Output","type":"select","default":"data","runtimeExpression":false,
@@ -364,14 +424,13 @@ impl Node {
                 ]
             }));
         }
-        crate::parameters::controls(self, &mut fields);
         schema["fields"] = Value::Array(fields);
         Descriptor {
             kind: self.kind.into(),
             display_name: self.name.into(),
             description: self.description.into(),
             category: "GitLab".into(),
-            icon: "git-merge".into(),
+            icon: "brand:gitlab".into(),
             inputs: vec!["main".into()],
             outputs: vec!["main".into()],
             dynamic_outputs: false,

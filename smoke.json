@@ -7,7 +7,7 @@
       "name": "GitLab · list issues",
       "credentials": [
         {
-          "type": "plugin:91b7f7e4c25d4c244278fb2182ab3a7e627cf95a6f8f6b3548d6f2c6a4cad8ca",
+          "type": "plugin:3152bc7c8a778f978aff22df9db8683b84ab389367951ade80ab9896a7c920a1",
           "name": "GitLab smoke account"
         }
       ],
@@ -35,12 +35,13 @@
           },
           {
             "id": "read",
-            "type": "tenantpkg.gitlab.gitlab.issues@4.0.0:dde4260ca4c0cb9bd1c05b371ed965d7043c800221513410d393c0e1e21608ab",
+            "type": "tenantpkg.gitlab.gitlab.api@5.0.0:18b26df6f161dec40f84a78baf4036ace9fbf9ad967fc10adbdc1b65375bf612",
             "position": {
               "x": 270,
               "y": 0
             },
             "config": {
+              "resource": "issues",
               "operation": "issues",
               "output": "data",
               "credential": "rustmation:credential:0",

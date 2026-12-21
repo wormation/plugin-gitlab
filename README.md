@@ -1,27 +1,26 @@
 # GitLab for Wormation
 
-Version 4.0.0 provides seven nodes in the **GitLab** palette group:
+Version 5.0.0 provides two nodes in the **GitLab** palette group:
 
-| Node | Kind | Use it for |
-| --- | --- | --- |
-| GitLab Issues | `gitlab.issues` | Issues, comments, links and time tracking |
-| GitLab Merge Requests | `gitlab.merge_requests` | Reviews, approvals, discussions, diffs and merging |
-| GitLab Projects & Groups | `gitlab.project` | Projects, groups, members, users, labels, milestones and boards |
-| GitLab Repository | `gitlab.repository` | Files, branches, commits, statuses, tags and releases |
-| GitLab CI/CD | `gitlab.cicd` | Pipelines, tests, jobs, environments, deployments and schedules |
-| GitLab Custom Request | `gitlab.api` | Custom REST calls and global search |
-| GitLab Binary Download | `gitlab.download` | Raw files, repository ZIPs and job artifacts |
+- **GitLab** (`gitlab.api`): choose a connection, then search **Resource**
+  and **Operation**. The six resources cover 140 REST operations. Changing
+  the resource clears an incompatible operation and keeps the connection.
+- **GitLab Binary Download** (`gitlab.download`): download raw files, repository
+  ZIPs, job artifact archives or individual artifacts. Wormation requires a
+  separate node because binary transfers cannot run in batches, while paging
+  and 10 MiB REST responses require batching.
 
-Use protocol 0.3 servers and workers supporting plugin credentials with service
-paths, `paged-reads`, `http-body-10m`, `binary-download` and `download-envelope`.
+Use Wormation 0.53+ with protocol 0.3 enabled. The packer, server and workers
+must support `dependent-choices`, plugin credentials with service paths,
+`paged-reads`, `http-body-10m`, `binary-download` and `download-envelope`.
 Review grants when upgrading; older pinned flows stay on their version.
 Verify the release SHA-256 and signature according to your installation policy.
 
 ## Connect
 
 1. Approve the exact instance host and the **GitLab connection** credential type.
-   This grants access across all seven nodes. Approve
-   `binary-download` separately for GitLab Binary Download. GitLab Custom Request can call
+   This grants access across both nodes. Approve
+   `binary-download` separately for GitLab Binary Download. Custom Request can call
    any REST endpoint allowed by the token, including administrative writes.
    Use a narrowly scoped account. For private
    addresses the installation administrator must also allow the destination
@@ -39,16 +38,48 @@ Verify the release SHA-256 and signature according to your installation policy.
 
 ## Operations and migration
 
+### Upgrading from v4
+
+Install and activate v5 alongside the old package. Keep the old version and
+its grants enabled for pinned workflows, queued runs and rollback. In a draft,
+replace each REST node with **GitLab**, select the connection again and choose
+the resource below. Keep the existing operation ID and settings. If the old
+node used an implicit operation, explicitly select the old default.
+
+| Previous kind | Resource | Stored `resource` | Previous default `operation` |
+| --- | --- | --- | --- |
+| `gitlab.issues` | Issues | `issues` | `issues` |
+| `gitlab.merge_requests` | Merge Requests | `merge_requests` | `pullRequests` |
+| `gitlab.project` | Projects & Groups | `project` | `projects` |
+| `gitlab.repository` | Repository | `repository` | `tree` |
+| `gitlab.cicd` | CI/CD | `cicd` | `pipelines` |
+| `gitlab.api` | Custom Request & Search | `api` | `request` |
+
+**Custom Request migration:** `gitlab.api` keeps its kind, but its default
+operation changes in v5. When upgrading a v4 custom request, explicitly set
+`"resource":"api","operation":"request"` and retain the method, path and query.
+For global search, set `"resource":"api","operation":"search"`.
+
+New GitLab nodes default to **Issues → List issues**. Resource and operation
+are fixed selectors. The host rejects invalid pairs on save and the plugin
+checks them before sending requests. Binary Download keeps its existing kind
+and operation IDs; it has no resource selector.
+
+Review the project, payload and query before enabling **Confirm this GitLab
+write** (`"confirm":true`). Changing operation clears confirmation in the
+editor. For custom non-GET requests, select the matching **Confirm custom
+request method** instead (for example `"method":"PATCH","confirmMethod":"PATCH"`).
+Confirmation is part of the saved configuration and applies to every input.
+Check downstream mappings with read-only calls before publishing.
+
 ### Upgrading from v3
 
-**Breaking change:** The six REST nodes default to **Data (one item per
+Since v4, REST operations default to **Data (one item per
 record)**. GitLab Binary Download still returns a `binary` reference with
 `status` and `headers`.
 
-1. Install, approve and enable v4 separately. Keep the old package, credentials
-   and grants available for pinned workflows, queued runs and rollback.
-2. Upgrade a draft and select the GitLab connection. If `output` was omitted,
-   v4 uses `data`. A saved `response`, `body` or `items` selection stays in
+1. Follow the v4 migration table above to move the draft to v5.
+2. If `output` was omitted, v5 uses `data`. A saved `response`, `body` or `items` selection stays in
    effect. To switch it, choose **Output → Data (one item per record)** or set
    `"output":"data"`. Choose **Full response** (`response`) to keep the v3
    envelope when upgrading a draft with no explicit selection.
@@ -63,9 +94,9 @@ record)**. GitLab Binary Download still returns a `binary` reference with
 
 ### Older versions
 
-When upgrading from v2, move issue and merge request operations from **GitLab**
-to **GitLab Issues** and **GitLab Merge Requests** respectively. Move project,
-group and user operations from **GitLab API** to **GitLab Projects & Groups**.
+When upgrading from v2, use the **Issues** or **Merge Requests** resource
+for the old **GitLab** node. Move project, group and user operations from
+**GitLab API** to **Projects & Groups**.
 Select the operation explicitly when replacing a node that used a v2 default.
 The project field appears only for operations on an existing project.
 
@@ -76,7 +107,7 @@ input. Supply ordered query pairs such as `page` and `per_page`.
 or `{{ $json.data }}`. The default payload is `{}`. Nonempty structured
 fields override matching JSON keys. Use the JSON field for additional
 options or to clear a value explicitly. Automatic retries are disabled on
-all seven nodes. Check GitLab before retrying an uncertain write; retries
+both nodes. Check GitLab before retrying an uncertain write; retries
 can create duplicates. Use an explicit error branch for retrying reads.
 
 ### Examples
@@ -84,17 +115,17 @@ can create duplicates. Use an explicit error branch for retrying reads.
 Select the operation in the editor. These examples show stored configuration
 without the credential. Supply the connection separately. The [operation
 catalog](src/catalog.rs) lists all IDs, HTTP methods and route parameters.
-It uses SDK 0.3.0's `forms` feature for the operation selector and ordered
+It uses SDK 0.4.0's `forms` feature for the dependent selectors and ordered
 query parameters. The `guest-v3` feature selects the execution protocol.
 
 | Task | Configuration |
 | --- | --- |
-| Comment on a merge request | `{"operation":"createMergeRequestNote","project":"team/app","mergeRequestIid":"{{ $json.iid }}","comment":"Reviewed by CI"}` |
-| Review code | `{"operation":"mergeRequestDiffs","project":"team/app","mergeRequestIid":"7","output":"data"}` |
-| Read a repository file | `{"operation":"getFile","project":"42","filePath":"config/app.json","query":[{"name":"ref","value":"main"}]}` |
-| Start a pipeline | `{"operation":"createPipeline","project":"42","ref":"main","variables":"[{\"key\":\"STAGE\",\"value\":\"demo\"}]"}` |
-| List projects in a group | `{"operation":"groupProjects","group":"org/team","pages":"5"}` |
-| Custom API call | `{"operation":"request","method":"GET","path":"/projects/42/statistics"}` |
+| Comment on a merge request | `{"resource":"merge_requests","operation":"createMergeRequestNote","confirm":true,"project":"team/app","mergeRequestIid":"{{ $json.iid }}","comment":"Reviewed by CI"}` |
+| Review code | `{"resource":"merge_requests","operation":"mergeRequestDiffs","project":"team/app","mergeRequestIid":"7","output":"data"}` |
+| Read a repository file | `{"resource":"repository","operation":"getFile","project":"42","filePath":"config/app.json","query":[{"name":"ref","value":"main"}]}` |
+| Start a pipeline | `{"resource":"cicd","operation":"createPipeline","confirm":true,"project":"42","ref":"main","variables":"[{\"key\":\"STAGE\",\"value\":\"demo\"}]"}` |
+| List projects in a group | `{"resource":"project","operation":"groupProjects","group":"org/team","pages":"5"}` |
+| Custom API call | `{"resource":"api","operation":"request","method":"GET","path":"/projects/42/statistics"}` |
 | Download job artifacts | `{"operation":"downloadArtifacts","project":"42","jobId":"123"}` |
 
 Use project-local IIDs for issues and merge requests. Supply `expectedSha`
@@ -162,7 +193,7 @@ The fixture uses disposable PostgreSQL and loopback transport for native
 and installed calls. It checks legacy full responses against native requests,
 reopens saved drafts and verifies direct `{{ $json.iid }}` mappings and counts.
 Use `--bundle PATH --export-smoke smoke.json` for a CI candidate. Add
-`--previous PATH` with a v3 bundle to exercise upgrade and rollback with
+`--previous PATH` with a v3 or v4 bundle to exercise upgrade and rollback with
 read-only calls. Use `--migration` only with a matching core replacement catalog;
 `--marketplace` fetches a published release from GitHub.
 

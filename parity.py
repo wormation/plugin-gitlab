@@ -31,6 +31,8 @@ def downstream(call, node, credential, mode=None, *, flow=None, expected=None):
         flow = call("FlowService/CreateFlow", name="GitLab downstream")["flow"]
     start = next(n for n in flow["nodes"] if n["type"] == "trigger.start")
     config = dict(LIST, credential=credential)
+    if ".gitlab.api@" in node:
+        config.update(resource="issues", operation="issues")
     if mode is not None:
         config["output"] = mode
     assignments = [{"name": "issue", "value": "{{ $json.iid }}"}]
@@ -78,9 +80,11 @@ def downstream(call, node, credential, mode=None, *, flow=None, expected=None):
     return flow
 
 
-def upgrade_and_restore(api, call, previous, activation, kind, credential, account):
+def upgrade_and_restore(
+    api, call, previous, activation, kind, credential, account, calls
+):
     old = api.install(call, previous)
-    assert old["version"].startswith("3.")
+    assert old["version"].startswith(("3.", "4."))
     old_kind = next(k for k in old["kinds"] if ".gitlab.issues@" in k)
     recipe = old["credentialRequests"][0]["id"]
     call(
@@ -93,7 +97,25 @@ def upgrade_and_restore(api, call, previous, activation, kind, credential, accou
             approvedTypes=[recipe],
         ),
     )
-    original = downstream(call, old_kind, account(call, kind=recipe), "response")
+    old_credential = account(call, kind=recipe)
+    if old["version"].startswith("4."):
+        # v4 gitlab.api defaulted to a custom request. v5 needs an explicit pair.
+        old_api = next(k for k in old["kinds"] if ".gitlab.api@" in k)
+        custom = {"path": "/projects/42/statistics"}
+        for node, config in [
+            (old_api, dict(custom, credential=old_credential)),
+            (
+                kind,
+                dict(
+                    custom, credential=credential, resource="api", operation="request"
+                ),
+            ),
+        ]:
+            result = api.run(call, node, config, [ITEM])
+            assert result["status"] == "succeeded", result.get("error")
+        assert [c[:2] for c in calls] == [("GET", "/api/v4/projects/42/statistics")] * 2
+        calls.clear()
+    original = downstream(call, old_kind, old_credential, "response")
     flow_id, version = original["id"], original["draftVersion"]
 
     def publish(draft, previous):
@@ -119,7 +141,7 @@ def upgrade_and_restore(api, call, previous, activation, kind, credential, accou
     )["flow"]
     assert restored["nodes"] == original["nodes"]
     publish(restored["draftVersion"], changed["draftVersion"])
-    print("v3 → v4 saved response → data → v3 rollback passed", flush=True)
+    print(f"v{old['version']} → v5 saved response → data → rollback passed", flush=True)
 
 
 def check(api, args):
@@ -209,17 +231,10 @@ def check(api, args):
         )
         kinds = {
             name: next(k for k in plugin["kinds"] if f".gitlab.{name}@" in k)
-            for name in (
-                "issues",
-                "merge_requests",
-                "project",
-                "repository",
-                "api",
-                "cicd",
-                "download",
-            )
+            for name in ("api", "download")
         }
-        kind = kinds["issues"]
+        assert set(kinds.values()) == set(plugin["kinds"])
+        kind = kinds["api"]
         data = json.loads(args.bundle.read_bytes())
         digest = hashlib.sha256(base64.b64decode(data["component"])).hexdigest()
         assert all(k.endswith(f"@{plugin['version']}:{digest}") for k in kinds.values())
@@ -246,6 +261,12 @@ def check(api, args):
         assert {n["type"] for n in palette if n.get("category") == "GitLab"} == set(
             kinds.values()
         )
+        listed = next(n for n in palette if n["type"] == kind)
+        fields = json.loads(listed["configSchemaJson"])["fields"]
+        resource, operation = [f for f in fields if f["name"] != "credential"][:2]
+        assert resource["name"] == "resource" and len(resource["options"]) == 6
+        assert operation["name"] == "operation" and operation["dependsOn"] == "resource"
+        assert operation["searchable"] and len(operation["options"]) == 140
         smoke = {
             "format": 1,
             "variables": {},
@@ -269,6 +290,7 @@ def check(api, args):
                                 "type": kind,
                                 "position": {"x": 270, "y": 0},
                                 "config": {
+                                    "resource": "issues",
                                     "operation": "issues",
                                     "output": "data",
                                     "credential": "rustmation:credential:0",
@@ -293,6 +315,29 @@ def check(api, args):
         nested = account(call, ORIGIN + "/team")
         connection = account(call, ORIGIN + "/team", recipe)
         print(kind, hashlib.sha256(args.bundle.read_bytes()).hexdigest(), flush=True)
+        invalid = call("FlowService/CreateFlow", name="Invalid GitLab pair")["flow"]
+        (start,) = invalid["nodes"]
+        invalid["nodes"].append(
+            {
+                "id": "step",
+                "type": kind,
+                "configJson": json.dumps(
+                    dict(MERGES, resource="issues", credential=credential)
+                ),
+            }
+        )
+        invalid["edges"] = [{"from": start["id"], "to": "step"}]
+        try:
+            call(
+                "FlowService/SaveFlow",
+                flow=invalid,
+                expectedDraftVersion=invalid["draftVersion"],
+            )
+        except RuntimeError as err:
+            assert "operation" in str(err) and "resource" in str(err), err
+        else:
+            raise AssertionError("saved an invalid resource/operation pair")
+        assert not calls
         for mode, config, count, ok in [
             ("list", LIST, 1, True),
             ("bearer", LIST, 1, True),
@@ -320,13 +365,18 @@ def check(api, args):
             for node, account_id in [
                 (NATIVE, selected),
                 (
-                    kinds["merge_requests"] if mode == "merge" else kind,
+                    kind,
                     connection if mode == "instance" else credential,
                 ),
             ]:
                 plugin_call = node != NATIVE
                 calls.clear()
-                settings = dict(config, output="response") if plugin_call else config
+                settings = config
+                if plugin_call:
+                    resource = "merge_requests" if mode == "merge" else "issues"
+                    settings = dict(config, resource=resource, output="response")
+                    if config.get("operation") == "createIssue":
+                        settings["confirm"] = True
                 if mode == "instance" and not plugin_call:
                     settings = dict(config, baseUrl=ORIGIN + "/team/")
                 result = api.run(
@@ -421,6 +471,7 @@ def check(api, args):
                 else:
                     assert rows == expected, rows
         trace = {
+            "resource": "cicd",
             "operation": "jobTrace",
             "project": "42",
             "jobId": "1",
@@ -428,16 +479,16 @@ def check(api, args):
         }
         mode = "trace"
         calls.clear()
-        result = api.run(call, kinds["cicd"], trace, [ITEM])
+        result = api.run(call, kind, trace, [ITEM])
         assert len(calls) == 1 and json.loads(result["itemsJson"]) == [
             {"value": "job log\n"}
         ]
-        for mode, node, config, limit in [
-            ("item_limit", kind, dict(LIST, credential=credential), "100,000 items"),
-            ("byte_limit", kinds["cicd"], trace, "16 MiB"),
+        for mode, config, limit in [
+            ("item_limit", dict(LIST, credential=credential), "100,000 items"),
+            ("byte_limit", trace, "16 MiB"),
         ]:
             calls.clear()
-            result = api.run(call, node, config, [ITEM] * 16)
+            result = api.run(call, kind, config, [ITEM] * 16)
             assert len(calls) == 16 and result["status"] == "failed", (
                 mode,
                 len(calls),
@@ -449,7 +500,12 @@ def check(api, args):
         for name, config, method, path, payload in [
             (
                 "issues",
-                {"operation": "closeIssue", "project": "42", "issueIid": "7"},
+                {
+                    "operation": "closeIssue",
+                    "confirm": True,
+                    "project": "42",
+                    "issueIid": "7",
+                },
                 "PUT",
                 "projects/42/issues/7",
                 {"state_event": "close"},
@@ -458,6 +514,7 @@ def check(api, args):
                 "merge_requests",
                 {
                     "operation": "createMergeRequestNote",
+                    "confirm": True,
                     "project": "42",
                     "mergeRequestIid": "9",
                     "comment": "{{ $json.data.title }}",
@@ -493,6 +550,7 @@ def check(api, args):
                 "cicd",
                 {
                     "operation": "createPipeline",
+                    "confirm": True,
                     "project": "42",
                     "ref": "main",
                     "variables": '[{"key":"STAGE","value":"demo"}]',
@@ -506,6 +564,7 @@ def check(api, args):
                 {
                     "operation": "request",
                     "method": "PATCH",
+                    "confirmMethod": "PATCH",
                     "path": "/projects/42",
                     "body": '{"name":"test"}',
                 },
@@ -522,9 +581,10 @@ def check(api, args):
             ),
         ]:
             calls.clear()
-            result = api.run(
-                call, kinds[name], dict(config, credential=credential), [ITEM]
-            )
+            node = kinds["download"] if name == "download" else kind
+            if name != "download":
+                config = dict(config, resource=name)
+            result = api.run(call, node, dict(config, credential=credential), [ITEM])
             assert result["status"] == "succeeded", (name, result.get("error"))
             assert len(calls) == 1 and calls[0][:2] == (method, "/api/v4/" + path), (
                 calls
@@ -574,7 +634,7 @@ def check(api, args):
             result = api.resume_snapshot(
                 call,
                 kind,
-                dict(CREATE, credential=credential),
+                dict(CREATE, confirm=True, credential=credential),
                 [ITEM],
                 before_resume=withdraw,
             )
@@ -640,14 +700,9 @@ def check(api, args):
                 (CREATE, bearer, credential),
                 (dict(MERGES, baseUrl=ORIGIN + "/team"), nested, connection),
             ]:
-                target = (
-                    kinds["merge_requests"]
-                    if config.get("operation") == "pullRequests"
-                    else kind
-                )
                 api.migration(
                     call,
-                    [(NATIVE, selected), (target, replacement)],
+                    [(NATIVE, selected), (kind, replacement)],
                     config,
                     activation,
                 )
@@ -655,7 +710,7 @@ def check(api, args):
             assert before == snapshot()
         if args.previous:
             upgrade_and_restore(
-                api, call, args.previous, activation, kind, credential, account
+                api, call, args.previous, activation, kind, credential, account, calls
             )
             assert len(calls) == 3 and all(c[0] == "GET" for c in calls)
             calls.clear()
@@ -692,7 +747,9 @@ def check(api, args):
         call("TeamService/SwitchTenant", tenantId=other)
         assert not call("PluginService/ListPlugins").get("plugins")
         try:
-            api.run(call, kind, dict(CREATE, credential=credential), [ITEM])
+            api.run(
+                call, kind, dict(CREATE, confirm=True, credential=credential), [ITEM]
+            )
         except RuntimeError as err:
             assert TOKEN not in str(err)
         else:
@@ -712,7 +769,9 @@ if __name__ == "__main__":
     )
     parser.add_argument("--export-smoke", type=Path)
     parser.add_argument(
-        "--previous", type=Path, help="Also test upgrade and rollback with a v3 bundle"
+        "--previous",
+        type=Path,
+        help="Also test upgrade and rollback with a v3 or v4 bundle",
     )
     parser.add_argument("--migration", action="store_true")
     parser.add_argument("--marketplace", action="store_true")

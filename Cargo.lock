@@ -227,7 +227,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "plugin-gitlab"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "base64",
  "serde",
@@ -523,9 +523,9 @@ dependencies = [
 
 [[package]]
 name = "wormation-plugin-sdk"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16a265bbbc198864d4d14c8097acc1b6c9a802fa9a9af5c16725e19b359d6061"
+checksum = "e30912a827299a1865241bcff9fc6d24cc1e4e371fbe58119bc5d1dc745ad6af"
 dependencies = [
  "serde_json",
  "wit-bindgen",

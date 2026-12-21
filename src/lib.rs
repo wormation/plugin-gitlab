@@ -148,12 +148,23 @@ fn validate(node: &'static Node, config: &Value) -> Result<Endpoint, String> {
             "Use a fixed HTTPS GitLab instance without credentials, query or fragment".into(),
         );
     }
-    let id = fixed(config, "operation", node.routes[0].id)?;
-    let route = node
+    let default = &node.resources[0];
+    let resource = if node.download() {
+        default
+    } else {
+        let key = fixed(config, "resource", default.id)?;
+        node.resources
+            .iter()
+            .find(|r| r.id == key)
+            .ok_or("Select a GitLab resource")?
+    };
+    // Use the descriptor's one default, never fall back to another resource's first route.
+    let id = fixed(config, "operation", default.routes[0].id)?;
+    let route = resource
         .routes
         .iter()
         .find(|r| r.id == id)
-        .ok_or("select a supported operation")?;
+        .ok_or("Select a valid operation for the GitLab resource")?;
     if route.needs_project() && config["project"].as_str().is_none_or(str::is_empty) {
         return Err("fill in `project`".into());
     }
@@ -166,6 +177,16 @@ fn validate(node: &'static Node, config: &Value) -> Result<Endpoint, String> {
     } else {
         route.method
     };
+    if method != "GET" {
+        let confirmed = if route.method == "CUSTOM" {
+            config["confirmMethod"] == method
+        } else {
+            config["confirm"] == true
+        };
+        if !confirmed {
+            return Err(format!("Confirm the GitLab write: {method} {id}"));
+        }
+    }
     let pages = if route.list {
         fixed(config, "pages", "1")?
             .parse::<u8>()
@@ -388,7 +409,7 @@ mod tests {
     }
     #[test]
     fn preserve_query_order_and_typed_payload() {
-        let config = json!({"credential":{"url":"https://git.example/gitlab/"},"project":"42","operation":"createIssue","body":"{{ $json.data }}","query":[{"name":"labels","value":"a"},{"name":"labels","value":"b"}]});
+        let config = json!({"credential":{"url":"https://git.example/gitlab/"},"project":"42","operation":"createIssue","confirm":true,"body":"{{ $json.data }}","query":[{"name":"labels","value":"a"},{"name":"labels","value":"b"}]});
         let req = request(&validate(&config).unwrap(), &config, |key| {
             Ok(if key == "body" {
                 json!({"title":"Bug"})

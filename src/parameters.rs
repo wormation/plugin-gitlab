@@ -1,6 +1,5 @@
 //! Optional form controls supplement the raw JSON payload. The same mapping
 //! drives visibility and rendering, so hidden values never affect other routes.
-use crate::catalog::Node;
 use serde_json::{Value, json};
 
 enum Kind {
@@ -209,18 +208,9 @@ const PARAMS: &[Parameter] = &[
     ),
 ];
 
-pub fn controls(node: &Node, fields: &mut Vec<Value>) {
+pub fn controls(fields: &mut Vec<Value>) {
     for (name, label, _, kind, ops) in PARAMS {
-        let visible: Vec<_> = node
-            .routes
-            .iter()
-            .filter(|r| ops.contains(&r.id))
-            .map(|r| r.id)
-            .collect();
-        if visible.is_empty() {
-            continue;
-        }
-        let mut field = json!({"name":name,"label":label,"type":"string","expression":true,"showIf":{"operation":visible}});
+        let mut field = json!({"name":name,"label":label,"type":"string","expression":true,"showIf":{"operation":ops}});
         match kind {
             Flag => {
                 field["type"] = json!("select");
